@@ -444,9 +444,21 @@ final class Model: ObservableObject {
         for a in accounts where !groups.contains(a.group) { groups.append(a.group) }
         for group in groups {
             let inGroup = usable.filter { $0.0.group == group }
-            guard let worst = inGroup.min(by: { $0.1 < $1.1 }), worst.1 < 10,
-                  let best = inGroup.filter({ $0.0.id != worst.0.id }).max(by: { $0.1 < $1.1 }), best.1 >= 10 else { continue }
-            lines.append("Use \(best.0.name) · \(worst.0.name) resets \(resetText(worst.2.binding?.resetsAt))")
+            guard let worst = inGroup.min(by: { $0.1 < $1.1 }), worst.1 < 10 else { continue }
+            guard let best = inGroup.filter({ $0.0.id != worst.0.id }).max(by: { $0.1 < $1.1 }), best.1 >= 10 else {
+                // Nothing in the group to switch to: say when the first one comes back instead.
+                if inGroup.count > 1 {
+                    let first = inGroup.compactMap { x in x.2.binding?.resetsAt.map { (x.0, $0) } }.min { $0.1 < $1.1 }
+                    lines.append("All \(inGroup.count)\(group.isEmpty ? "" : " " + group) accounts low"
+                                 + (first.map { " · \($0.0.name) back \(resetText($0.1))" } ?? ""))
+                }
+                continue
+            }
+            // Say so when the suggested account is itself on course to run out before the other comes back.
+            let back = worst.2.binding?.resetsAt
+            let bestOut = [best.2.week, best.2.fiveHour].compactMap { $0 }.compactMap { runOut($0) }.min()
+            let caveat = bestOut.flatMap { out in back.map { out < $0 } ?? true ? " until ~\(resetText(out))" : nil } ?? ""
+            lines.append("Use \(best.0.name)\(caveat) · \(worst.0.name) back \(resetText(back))")
         }
         return lines
     }

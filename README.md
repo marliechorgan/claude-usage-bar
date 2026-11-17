@@ -79,7 +79,7 @@ Quit and reopen the app after editing the file.
 
 Each account is one row: its desktop app's own icon, a green dot when that app is open, and one status line. The status says the account is **out** and when it comes back, that it **runs out** around a given time if use carries on at its rate so far this window, or otherwise when the week resets. Under it, each limit has a bar of how much is used and a tick at how far through that window the clock is: fill past the tick means the account is being used faster than an even pace (hover for by how many points). Colour only means something: orange when more than 5 points over pace or set to run out early, red when out or 10% or less is left. Click a row to open or switch to that account's desktop app; hover it for where the reading came from and how old it is. A reading over 20 minutes old says so under its bars.
 
-The "Use X" line appears when an account is nearly out (under 10% left) and another account in the same `group` isn't. Give an account its own `group` to keep it out of those suggestions.
+The "Use X" line appears when an account is nearly out (under 10% left) and another account in the same `group` isn't. If the suggested account is itself on course to run out first, the line says until roughly when. If every account in the group is low, it says so and names the first one back. Give an account its own `group` to keep it out of those suggestions.
 
 In the menu bar with Mark set to None, numbers in the same `group` are separated by a dot and groups by a bar.
 
