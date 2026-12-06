@@ -480,9 +480,10 @@ struct Assessment {
 /// The status rules, all of them: Out, then Runs out early, then Tight, else On track.
 /// - Out: the week, or (when shown) the 5-hour limit, is used up.
 /// - Runs out early: at this pace the week runs out `earlyMargin` or more before it resets.
-/// - Tight: it runs out within `earlyMargin` of the reset, or heads for `tightEnd`%+, or has
-///   `tightLeft`% or less left, or its Fable allowance stops before the reset, or the 5-hour
-///   limit (when shown) is `tightFive`%+ used.
+/// - Tight: the week runs out within `earlyMargin` of the reset, or heads for `tightEnd`%+, or has
+///   `tightLeft`% or less left.
+/// The status is the week's own (it colours the big percent). A Fable allowance running out, a busy
+/// 5-hour window or an old reading each colour only their own tag or label.
 func assess(_ r: Reading, fable: FableInfo?, fiveHour: Bool, now: Date = Date()) -> Assessment {
     let w = r.week(at: now), f = fiveHour ? r.fiveHour(at: now) : nil
     let reset = w?.resetsAt
@@ -498,8 +499,7 @@ func assess(_ r: Reading, fable: FableInfo?, fiveHour: Bool, now: Date = Date())
     var status = Status.onTrack
     if let out {
         status = reset.map { $0.timeIntervalSince(out) >= earlyMargin } ?? true ? .runsOutEarly : .tight
-    } else if (w?.left ?? 100) <= tightLeft || (projected ?? 0) >= tightEnd || fableStops != nil
-                || (f?.used ?? 0) >= tightFive {
+    } else if (w?.left ?? 100) <= tightLeft || (projected ?? 0) >= tightEnd {
         status = .tight
     }
     return Assessment(status: status, week: w, five: f, runOut: out, backAt: nil, fiveOut: false,
@@ -629,6 +629,19 @@ let bigContext = 300_000.0
 func tokenText(_ n: Double) -> String {
     n >= 999_500 ? String(format: "%.1fM", n / 1_000_000) : "\(Int((n / 1000).rounded()))K"
 }
+
+/// Titles that appear more than once in a list: those rows also show their model, to tell them apart.
+func collidingTitles(_ rows: [UseRow]) -> Set<String> {
+    var seen: [String: Int] = [:]
+    for r in rows where !r.isGroup { seen[r.title, default: 0] += 1 }
+    return Set(seen.filter { $0.value > 1 }.keys)
+}
+
+/// Width a session title gets on its own line: the row less the percent column (and the last-hour
+/// column when shown). The row's second line holds the bar, size and cache clock, so nothing else
+/// competes with the title.
+let detailRowWidth = Metrics.panelWidth - 2 * Metrics.pad - 16 - Metrics.icon - 10
+func titleRoom(valueWidth: CGFloat, lastColumn: Bool) -> CGFloat { detailRowWidth - valueWidth - 6 - (lastColumn ? 56 : 0) }
 
 /// Plain names for the by_source keys the companion tool writes; other keys are shown as written.
 let sourceNames: [(key: String, label: String)] = [("desktop", "you"), ("subagents", "helpers"), ("fleet", "background")]
@@ -1288,16 +1301,19 @@ struct UsageDetails: View {
         let live = entry.activeNow.flatMap { $0.isEmpty ? nil : $0 }
         let rows = useRows(entry.topSessions, preferLastHour: live == nil)
         let anyLast = live == nil && rows.contains { $0.lastHour != nil }
+        let weekDupes = collidingTitles(rows)
         let top = max(rows.map(\.points).max() ?? 1, 0.001)
         VStack(alignment: .leading, spacing: 4) {
             if let live {
                 let nowRows = useRows(live)
+                let nowDupes = collidingTitles(nowRows)
                 let nowTop = max(nowRows.compactMap(\.lastHour).max() ?? 1, 0.001)
                 header("Now", right: "an hour",
                        help: "Sessions with a call in the last hour, by how much of the week each used in that hour. Estimated from logs.")
                 ForEach(Array(nowRows.enumerated()), id: \.offset) { _, row in
                     line(row, title: row.isGroup ? groupTitle(row) : row.title, chevron: nil, value: row.lastHour ?? 0,
-                         suffix: "/h", top: nowTop, anyLast: false, cache: row.isGroup ? nil : cacheTag(expires: row.cacheExpiresAt, cold: row.coldRestartPct, now: now))
+                         suffix: "/h", top: nowTop, anyLast: false, cache: row.isGroup ? nil : cacheTag(expires: row.cacheExpiresAt, cold: row.coldRestartPct, now: now),
+                         showModel: nowDupes.contains(row.title))
                 }
                 header("This week", right: "of the week", help: weekHelp).padding(.top, 3)
             } else {
@@ -1327,7 +1343,8 @@ struct UsageDetails: View {
                 } else {
                     let recent = row.lastCallAt.map { now.timeIntervalSince($0) <= cacheRecent } ?? false
                     line(row, title: row.title, chevron: nil, value: row.points, top: top, anyLast: anyLast,
-                         cache: recent ? cacheTag(expires: row.cacheExpiresAt, cold: row.coldRestartPct, now: now) : nil)
+                         cache: recent ? cacheTag(expires: row.cacheExpiresAt, cold: row.coldRestartPct, now: now) : nil,
+                         showModel: weekDupes.contains(row.title))
                 }
             }
             if rows.isEmpty { Text("No sessions in the logs this week").font(.system(size: 10.5)) }
@@ -1337,7 +1354,7 @@ struct UsageDetails: View {
                 header("By thread", right: "of the week", help: "The week by thread since the reset, largest first.").padding(.top, 3)
                 ForEach(Array(threads.enumerated()), id: \.offset) { _, t in
                     line(UseRow(title: t.name, points: t.points, model: "", lastHour: nil), title: t.name, chevron: nil,
-                         value: t.points, top: topThread, anyLast: false, barColor: .primary)
+                         value: t.points, top: topThread, anyLast: false, barColor: .primary, twoLines: false)
                 }
             }
             if !entry.bySource.isEmpty {
@@ -1370,37 +1387,57 @@ struct UsageDetails: View {
     }
 
     func line(_ row: UseRow, title: String, chevron: String?, value: Double, suffix: String = "", top: Double, anyLast: Bool,
-              indent: CGFloat = 0, weight: Font.Weight = .medium, barColor: Color? = nil, cache: Chip? = nil) -> some View {
-        HStack(spacing: 6) {
-            Text(title).font(.system(size: 10.5, weight: weight)).lineLimit(1).truncationMode(.tail)
-                .padding(.leading, indent)
-            if let chevron { Image(systemName: chevron).font(.system(size: 8, weight: .bold)) }
-            Spacer(minLength: 6)
-            if let cache {
-                Text(cache.text).font(.system(size: 9, weight: .bold)).monospacedDigit().fixedSize()
-                    .foregroundStyle(Ink.chip(cache.tone))
-                    .padding(.horizontal, 3).padding(.vertical, 0.5)
-                    .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(Ink.chip(cache.tone), lineWidth: 1))
-                    .help(cache.help)
-            }
-            if let c = row.contextTokens, c > bigContext {
-                Text(tokenText(c)).font(.system(size: 9, weight: .bold)).monospacedDigit().fixedSize()
-                    .help("This conversation is \(tokenText(c)) tokens long, and every step re-reads it, which is why it costs so much.")
-            }
-            ZStack(alignment: .leading) {
-                Rectangle().fill(Color.primary).frame(width: 40, height: 0.75)   // hairline track
-                Rectangle().fill(barColor ?? modelColor(row.model)).frame(width: max(2, 40 * min(1, value / top)), height: 4)
-            }
-            Text(pctText(value) + suffix).font(.system(size: 10.5, weight: .semibold)).monospacedDigit()
-                .frame(width: suffix.isEmpty ? 36 : 48, alignment: .trailing)
-            if anyLast {
-                HStack(spacing: 3) {
-                    if let l = row.lastHour, l > 0 {
-                        Circle().fill(Color.primary).frame(width: 5, height: 5)
-                        Text(pctText(l)).font(.system(size: 10.5, weight: .semibold)).monospacedDigit()
+              indent: CGFloat = 0, weight: Font.Weight = .medium, barColor: Color? = nil, cache: Chip? = nil,
+              twoLines: Bool = true, showModel: Bool = false) -> some View {
+        let valueWidth: CGFloat = suffix.isEmpty ? 36 : 48
+        let bar = ZStack(alignment: .leading) {
+            Rectangle().fill(Color.primary).frame(width: 40, height: 0.75)   // hairline track
+            Rectangle().fill(barColor ?? modelColor(row.model)).frame(width: max(2, 40 * min(1, value / top)), height: 4)
+        }
+        let valueText = Text(pctText(value) + suffix).font(.system(size: 10.5, weight: .semibold)).monospacedDigit()
+            .frame(width: valueWidth, alignment: .trailing)
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Text(title).font(.system(size: 10.5, weight: weight)).lineLimit(1).truncationMode(.tail)
+                    if showModel, !row.model.isEmpty {
+                        Text(modelName(row.model)).font(.system(size: 9, weight: .medium)).foregroundStyle(modelColor(row.model)).fixedSize()
                     }
+                    if let chevron { Image(systemName: chevron).font(.system(size: 8, weight: .bold)) }
                 }
-                .frame(width: 50, alignment: .trailing)
+                .padding(.leading, indent)
+                Spacer(minLength: 6)
+                if !twoLines { bar }
+                valueText
+                if anyLast {
+                    HStack(spacing: 3) {
+                        if let l = row.lastHour, l > 0 {
+                            Circle().fill(Color.primary).frame(width: 5, height: 5)
+                            Text(pctText(l)).font(.system(size: 10.5, weight: .semibold)).monospacedDigit()
+                        }
+                    }
+                    .frame(width: 50, alignment: .trailing)
+                }
+            }
+            if twoLines {
+                // The second, smaller line: the share as a bar, then the conversation's size and its cache clock.
+                HStack(spacing: 6) {
+                    bar
+                    if let c = row.contextTokens, c > bigContext {
+                        Text(tokenText(c)).font(.system(size: 9, weight: .bold)).monospacedDigit().fixedSize()
+                            .help("This conversation is \(tokenText(c)) tokens long, and every step re-reads it, which is why it costs so much.")
+                    }
+                    if let cache {
+                        Text(cache.text).font(.system(size: 9, weight: .bold)).monospacedDigit().fixedSize()
+                            .foregroundStyle(Ink.chip(cache.tone))
+                            .padding(.horizontal, 3).padding(.vertical, 0.5)
+                            .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(Ink.chip(cache.tone), lineWidth: 1))
+                            .help(cache.help)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, indent)
+                .padding(.bottom, 2)
             }
         }
         .help(rowHelp(row, title: title))
@@ -2119,14 +2156,26 @@ func selftest() -> Int32 {
     // 52 used at half way runs out 6.5 hours early, 51.7 used 5.5 hours early: the 6-hour line sits between.
     expect("status: the 6-hour line between early and tight", status(read(52)) == .runsOutEarly && status(read(51.7)) == .tight)
     expect("status: heading for 92% is tight", status(read(46)) == .tight)
-    expect("status: Fable stopping before the reset is tight", status(read(20), fable: FableInfo(usedPct: 90, stopsAt: now.addingTimeInterval(5 * 3600))) == .tight)
+    expect("status: Fable stopping before the reset leaves the week on track", status(read(20), fable: FableInfo(usedPct: 90, stopsAt: now.addingTimeInterval(5 * 3600))) == .onTrack)
     expect("status: Fable stopping after the reset doesn't count", status(read(20), fable: FableInfo(usedPct: 50, stopsAt: now.addingTimeInterval(half + 3600))) == .onTrack)
     expect("status: a used-up week is out", status(read(100)) == .out)
     let fiveOut = assess(read(30, five: 100), fable: nil, fiveHour: true, now: now)
     expect("status: an empty 5-hour window is out until it refills", fiveOut.status == .out && fiveOut.fiveOut
            && fiveOut.backAt == now.addingTimeInterval(2 * 3600))
     expect("status: the 5-hour limit is ignored when hidden", status(read(30, five: 100), five: false) == .onTrack)
-    expect("status: 5-hour 85% used is tight", status(read(20, five: 85)) == .tight)
+    expect("status: a busy 5-hour window leaves the week on track (only its tag warns)", status(read(20, five: 85)) == .onTrack)
+    // The big percent: black unless the week itself runs out early or is tight, red when out.
+    let lowWeek = Reading(weekUsed: 3, weekResets: now.addingTimeInterval(6.5 * 86400), fiveUsed: nil, fiveResets: nil,
+                          takenAt: now.addingTimeInterval(-36 * 60))
+    let fableTue = FableInfo(usedPct: 60, stopsAt: now.addingTimeInterval(2 * 86400))
+    expect("percent colour: an old reading whose week lasts is black", Ink.status(assess(lowWeek, fable: nil, fiveHour: true, now: now).status) == .primary)
+    expect("percent colour: Fable running out early while the week lasts is black",
+           Ink.status(assess(read(20), fable: fableTue, fiveHour: true, now: now).status) == .primary)
+    expect("percent colour: old reading and Fable running out, week lasts, is black",
+           Ink.status(assess(lowWeek, fable: fableTue, fiveHour: true, now: now).status) == .primary)
+    expect("percent colour: the week running out early is orange, used up is red",
+           Ink.status(assess(read(60), fable: nil, fiveHour: true, now: now).status) == Ink.warn
+           && Ink.status(assess(read(100), fable: nil, fiveHour: true, now: now).status) == Ink.out)
     expect("status: too early in the week to say is on track", status(read(4, resetIn: weekWindow * 0.98)) == .onTrack)
     expect("warning mark: runs out early, or Fable stops within 6 hours",
            needsWarning(assess(read(60), fable: nil, fiveHour: true, now: now), now: now)
@@ -2170,6 +2219,13 @@ func selftest() -> Int32 {
     expect("rows: with last-hour figures, what's active now comes first", byLast.map(\.title) == ["Active", "Background work", "Big"])
     expect("rows: without them, the week so far decides", useRows([s("Small", 1), s("Big", 9)]).map(\.title) == ["Big", "Small"])
     expect("rows: at most five", useRows((1...9).map { s("r\($0)", Double($0)) }).count == 5)
+    let longTitle = "Quarterly planning and budget review for the team"
+    let w24 = (String(longTitle.prefix(24)) as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium)]).width
+    expect("rows: a title gets room for at least 24 characters on its own line",
+           w24 <= titleRoom(valueWidth: 48, lastColumn: false) && w24 <= titleRoom(valueWidth: 36, lastColumn: true))
+    let dupRows = useRows([s("Onboarding redesign", 7, "sonnet"), s("Onboarding redesign", 5), s("Research notes", 4), s("fleet: a", 1), s("fleet: b", 1)])
+    expect("rows: colliding titles are found, groups aside", collidingTitles(dupRows) == ["Onboarding redesign"]
+           && collidingTitles(useRows([s("A", 1), s("B", 2)])).isEmpty)
     expect("source split: scaled to the meter, in whole percents", sourceLine(["desktop": 34, "subagents": 11, "fleet": 12], meter: 55)
            == "you 33% · helpers 11% · background 11%")
     let shares = scaledShares([34, 11, 12], to: 55), shares2 = scaledShares([2.2, 1.1, 0.4], to: 3.4)
