@@ -1,6 +1,6 @@
 # Claude Usage Bar
 
-A macOS menu-bar app that shows how much of your Claude plan you've used: the weekly limit and the 5-hour limit, with reset times. It works for one Claude login or several side by side, and tells you which account to use when one runs low.
+A macOS menu-bar app that shows how much of your Claude plan you've used: the weekly limit and the 5-hour limit, when each resets, and whether an account will run out before it does. It works for one Claude login or several side by side.
 
 ![panel](screenshot.png)
 
@@ -49,7 +49,7 @@ Then create `~/.config/claude-usage-bar/accounts.json` (see `accounts.example.js
 | `name` | Required. Shown on the card and in Settings. |
 | `config_dir` | The account's `CLAUDE_CONFIG_DIR`. Leave out both this and `token_file` for your default `~/.claude` login. |
 | `token_file` | Instead of a config folder: a file holding a token from `claude setup-token`. |
-| `group` | The "Use X" hint only suggests an account in the same group, so it won't send personal work to a work seat. |
+| `group` | Accounts in the same group sit together; with Mark set to None the menu bar separates groups with a bar. |
 | `section` | Optional. The panel draws a divider between accounts whose section differs. Defaults to `group`. |
 | `desktop_app` | `false` makes the row not open anything, for a login you only use in the terminal. |
 | `subtitle` | Small text beside the name, e.g. the plan and what the account is for. |
@@ -79,11 +79,35 @@ Quit and reopen the app after editing the file.
 
 ## Reading the panel
 
-Each account is one row: its desktop app's own icon, a green dot when that app is open, and one status line. The status says the account is **out** and when it comes back, that it **runs out** around a given time if use carries on at its rate so far this window, or otherwise when the week resets. Under it, each limit has a bar of how much is used and a tick at how far through that window the clock is: fill past the tick means the account is being used faster than an even pace (hover for by how many points). Colour only means something: orange when more than 5 points over pace or set to run out early, red when out or 10% or less is left. Click a row to open or switch to that account's desktop app; hover it for where the reading came from and how old it is. A reading over 20 minutes old says so under its bars.
+Each account is one row you can read left to right without reading sentences: its app icon and name, then the big number, the share of the week used (or left, in Settings). The number is black when the account is fine, orange when it is tight or will run out early, red when it is out.
 
-The "Use X" line appears when an account is nearly out (under 10% left) and another account in the same `group` isn't. If the suggested account is itself on course to run out first, the line says until roughly when. If every account in the group is low, it says so and names the first one back. Give an account its own `group` to keep it out of those suggestions.
+Under it, one bar is the whole week, from the last reset on the left to the next reset at the right-hand end, which is labelled ("resets Fri 3pm"):
 
-In the menu bar with Mark set to None, numbers in the same `group` are separated by a dot and groups by a bar.
+- **solid**: used so far;
+- **outlined**: where the week ends if use carries on at this week's pace. If that is past the end, the outline and the reset turn orange: the account will run out before it resets;
+- **the upright mark labelled "today"**: how far through the week the clock is. Solid past it means faster than an even pace.
+
+Below the bar, at most a few short tags, most important first:
+
+| Tag | Means |
+|---|---|
+| **out Tue 4pm** (orange) | At this pace the week runs out then, before its reset. Hover for how early. |
+| **out until the reset** (red) | The week is used up. |
+| **5-hour out · back 4pm** (red) | The 5-hour limit is used up; it refills then. |
+| **5-hour 62%** | The 5-hour limit, shown once it is half used; orange from 80%. |
+| **Fable 70%** (purple) | How much of Fable's own allowance inside the week is used (needs a breakdown file). |
+| **Fable out tonight 8pm** (orange) | Fable's allowance runs out then, before the week resets; other models keep working. |
+| **now 3.1%/h** | How fast the account is using its week right now (needs a breakdown file with `rate_per_hour`). |
+
+Times are said the way people say them ("tonight 9pm", "tomorrow 10am", "Mon 10am"); a projected time is rounded to the hour, a reset time is exact. Hover over any mark, tag or number for the same thing in a full sentence.
+
+How the status is decided, in one place in the code (`assess`): **out** when the week, or the 5-hour limit if shown, is used up; **runs out early** when at this pace the week runs out 6 hours or more before it resets; **tight** when it runs out within 6 hours of the reset, heads for 90% or more, has 10% or less left, its Fable allowance stops before the reset, or the 5-hour limit is 80% used; otherwise **on track**.
+
+A reading over 20 minutes old says how old it is beside the name, in orange, because it may be out of date; ↻ checks every account now. The header says how old the oldest reading is. Accounts with no reading yet fold into one line at the foot ("3 accounts have no reading yet"); open it to see why for each (not checked yet, or what went wrong). Click a row to open or switch to that account's desktop app.
+
+The panel is white with black text in light mode and black with white text in dark mode. Colour is kept for meaning: one colour per model, orange for a warning, red for out.
+
+In the menu bar, a small ⚠︎ appears after the numbers when any account will run out early or a Fable allowance stops within 6 hours (Settings → Warning mark turns it off). With Mark set to None, numbers in the same `group` are separated by a dot and groups by a bar.
 
 ## What's using it
 
@@ -95,11 +119,17 @@ Optional. Set a top-level `breakdown_file` in the config to a JSON file that ano
 
 When the file has an entry for an account (matched on `name`, ignoring case), its row gains:
 
-- a thin bar under the weekly bar that splits what's used by model (Fable, Opus, Sonnet, Haiku), with one legend at the foot of the panel;
-- a line such as **Fable 17 of 50 · week full ~Mon 19:40**; when the Fable cap is less than a day away it leads with **Fable cap ~Mon 14:00** in orange;
-- a chevron: click the line to open **What's using it**, the top five sessions with their model and estimated share of the week, and the split between your own sessions, the helper agents they started, and background runs. It starts closed and remembers open or closed per account.
+- the solid part of its bar split by model (Fable, Opus, Sonnet, Haiku), with one legend at the foot of the panel;
+- the Fable tag, and the **now** tag when the file has `rate_per_hour`;
+- a chevron that opens **What's using it**:
+  - **Now** (when the file has `active_now`): the sessions with a call in the last hour, each with a small bar and how much of the week it used in that hour;
+  - **This week** (or **What's using it**): the top sessions, each with a small bar and its share of the week. Sessions whose title starts with `fleet:` are background runs and fold into one **Background work · 8 runs** row that opens to list them. When `last_hour` figures are present and there is no `active_now`, rows are sorted by the last hour first and show it in a column;
+  - a conversation over 300K tokens shows its size ("620K") on its row, because every step re-reads it;
+  - **By thread** (when the file has `by_thread`): one thin stacked bar with the three largest threads labelled;
+  - the split by source: "You 34% · helper agents 11% · background 12%" (sessions you ran, helper agents they started, scheduled and headless runs);
+  - **Week so far**: a small line of this week's own readings, with the pace to the reset dashed. The app keeps the last 14 days of its own weekly readings in `~/Library/Application Support/Claude Usage Bar/history.json`; with fewer than 3 readings over 6 hours this week it draws nothing.
 
-The weekly bar is still Claude's own meter. Everything from the breakdown file is an estimate from logs and is labelled as one. A file whose `generated_at` is more than 45 minutes old is treated as stale: the row says how old the estimate is and shows none of its numbers.
+It starts closed and remembers open or closed per account. The bar's length is still Claude's own meter; everything from the breakdown file is an estimate from logs and is labelled as one. A file whose `generated_at` is more than 45 minutes old is treated as stale: the row says how old the estimate is and shows none of its numbers.
 
 The file's shape (all times are epoch seconds; "points" are estimated percentage points of the weekly limit):
 
@@ -119,13 +149,16 @@ The file's shape (all times are epoch seconds; "points" are estimated percentage
       "fable_cap": 50,
       "fable_cap_eta": 1893990000,
       "full_eta": null,
-      "top_sessions": [ { "title": "Research notes", "points": 4.3, "model": "fable" } ]
+      "top_sessions": [ { "title": "Research notes", "points": 4.3, "model": "fable" } ],
+      "rate_per_hour": 3.1,
+      "by_thread": { "Onboarding": 21.0, "Data pipeline": 12.0 },
+      "active_now": [ { "title": "Research notes", "points": 4.3, "model": "fable", "last_hour": 1.2 } ]
     }
   ]
 }
 ```
 
-`generated_at` and an `accounts` list are required; without them the file is ignored. In an entry only `name` is required, and anything left out (or `null`) is left out of the row; an empty or missing session list says so when opened. `by_source` keys `desktop`, `subagents` and `fleet` are shown as "Your sessions", "Their helpers" and "Background runs"; other keys are shown as written. Model families other than the four above get a grey segment. `slot`, `week_pct`, `resets_at` and `est_points` are accepted but not shown: the app uses its own reading for the weekly figure.
+`generated_at` and an `accounts` list are required; without them the file is ignored. `rate_per_hour`, `by_thread` and `active_now` are optional, as are a session's `last_hour` (% of the week in the last hour), `context_tokens`, `last_call_at` and `session_id`; a file without them draws exactly as one always did. In an entry only `name` is required, and anything left out (or `null`) is left out of the row; an empty or missing session list says so when opened. `by_source` keys `desktop`, `subagents` and `fleet` are shown as "you", "helper agents" and "background"; other keys are shown as written. Model families other than the four above get a grey segment. `slot`, `week_pct`, `resets_at`, `est_points` and `full_eta` are accepted but not shown: the app uses its own reading for the weekly figure and its run-out time, so there is one run-out time, not two.
 
 The file is re-read every 30 seconds and whenever you open the panel.
 
@@ -137,16 +170,17 @@ It never reads, copies or refreshes your cookies or keychain, and never touches 
 
 ## Settings
 
-Click the sliders icon in the panel to choose: used or left, which accounts appear in the menu bar, which limit the menu-bar number shows, the 5-hour row, reset times, a notification when a nearly-used-up limit resets, and open at login. Which accounts appear in the menu bar is remembered by account name, so adding or reordering accounts keeps each setting with its account.
+Click the gear in the panel to choose: used or left, which accounts appear in the menu bar, which limit the menu-bar number shows, the warning mark, the 5-hour tag, the reset-time label, a notification when a nearly-used-up limit resets, and open at login. Which accounts appear in the menu bar is remembered by account name, so adding or reordering accounts keeps each setting with its account.
 
 ## Checking it
 
-`ClaudeUsageBar --selftest` checks the roles-file, usage-file and breakdown-file parsing, the Fable line and the pace maths on fixed inputs, and exits 1 if any case fails.
+`ClaudeUsageBar --selftest` checks, on fixed inputs and a fixed clock, the roles-file, usage-file and breakdown-file parsing, the status rules (including the 6-hour line between "tight" and "runs out early"), the time wording, the tags, the folding and sorting of sessions, the history file and line, the pace maths, and that a breakdown file without the optional fields draws pixel for pixel as it does with them absent. It exits 1 if any case fails.
 
 `ClaudeUsageBar --snapshot <dir>` takes live readings and renders the panel and settings, dark and light, to PNGs (and, with a breakdown file, the panel with every "What's using it" open, as `panel-expanded-*.png`). Two options let you render from fixture files instead of your own setup:
 
 - `--config <file>` uses that accounts file instead of yours. With it, the snapshot takes readings only from each account's `usage_file`: it runs no Claude Code check and makes no network call.
 - `--breakdown <file>` uses that breakdown file instead of the config's `breakdown_file`.
+- `--history <file>` draws the small week line from that history file. A snapshot only reads it, and never writes the app's own.
 
 ```bash
 "dist/Claude Usage Bar.app/Contents/MacOS/ClaudeUsageBar" --snapshot /tmp/shots \
