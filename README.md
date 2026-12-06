@@ -91,19 +91,19 @@ Below the bar, at most a few short tags, most important first:
 
 | Tag | Means |
 |---|---|
-| **out Tue 4pm** (orange) | At this pace the week runs out then, before its reset. Hover for how early. |
-| **out until the reset** (red) | The week is used up. |
-| **5-hour out · back 4pm** (red) | The 5-hour limit is used up; it refills then. |
+| **runs out Tue 4pm · 3 days early** (orange) | At this pace the week runs out then, that long before its reset. A week that lasts to its reset gets no tag. |
+| **week used up** (red) | The week is used up; the reset at the end of the bar says when it comes back. |
+| **5-hour used up · back 4pm** (red) | The 5-hour limit is used up; it refills then. |
 | **5-hour 62%** | The 5-hour limit, shown once it is half used; orange from 80%. |
 | **Fable 70%** (purple) | How much of Fable's own allowance inside the week is used (needs a breakdown file). |
-| **Fable out tonight 8pm** (orange) | Fable's allowance runs out then, before the week resets; other models keep working. |
+| **Fable runs out tonight 8pm** (purple) | Fable's allowance runs out then, before the week resets; other models keep working. It gets an orange outline when that is within 6 hours. |
 | **now 3.1%/h** | How fast the account is using its week right now (needs a breakdown file with `rate_per_hour`). |
 
-Times are said the way people say them ("tonight 9pm", "tomorrow 10am", "Mon 10am"); a projected time is rounded to the hour, a reset time is exact. Hover over any mark, tag or number for the same thing in a full sentence.
+Times are said the way people say them ("tonight 9pm", "tomorrow 10am", "Mon 10:15am"). Every projected time is rounded the same way, to the nearest 15 minutes ("4pm" on the hour); a reset time is exact. A line at the foot is the key: used, at this pace, today, reset, and (with a breakdown file) the model colours, marked "estimated" once. Hover over any mark, tag or number for the same thing in a full sentence.
 
 How the status is decided, in one place in the code (`assess`): **out** when the week, or the 5-hour limit if shown, is used up; **runs out early** when at this pace the week runs out 6 hours or more before it resets; **tight** when it runs out within 6 hours of the reset, heads for 90% or more, has 10% or less left, its Fable allowance stops before the reset, or the 5-hour limit is 80% used; otherwise **on track**.
 
-A reading over 20 minutes old says how old it is beside the name, in orange, because it may be out of date; ↻ checks every account now. The header says how old the oldest reading is. Accounts with no reading yet fold into one line at the foot ("3 accounts have no reading yet"); open it to see why for each (not checked yet, or what went wrong). Click a row to open or switch to that account's desktop app.
+A reading over 20 minutes old says how old it is beside the name, in orange, because it may be out of date; ↻ checks every account now. The header says how old the oldest reading is. Accounts with no reading yet fold into one line at the foot ("3 more accounts: no reading yet"); open it to see why for each (not checked yet, or what went wrong). Click a row to open or switch to that account's desktop app.
 
 The panel is white with black text in light mode and black with white text in dark mode. Colour is kept for meaning: one colour per model, orange for a warning, red for out.
 
@@ -121,12 +121,14 @@ When the file has an entry for an account (matched on `name`, ignoring case), it
 
 - the solid part of its bar split by model (Fable, Opus, Sonnet, Haiku), with one legend at the foot of the panel;
 - the Fable tag, and the **now** tag when the file has `rate_per_hour`;
+- when the file is more than 45 minutes old, a quiet **split 2 h old** in place of the split, and a plain black bar;
 - a chevron that opens **What's using it**:
   - **Now** (when the file has `active_now`): the sessions with a call in the last hour, each with a small bar and how much of the week it used in that hour;
-  - **This week** (or **What's using it**): the top sessions, each with a small bar and its share of the week. Sessions whose title starts with `fleet:` are background runs and fold into one **Background work · 8 runs** row that opens to list them. When `last_hour` figures are present and there is no `active_now`, rows are sorted by the last hour first and show it in a column;
+  - **This week** (or **What's using it**): the top sessions, each with a small bar and its share of the week. Sessions whose title starts with `fleet:` are background runs and fold into one **Background work · 8 runs** row; it starts closed and opens to the five largest and "3 more". When `last_hour` figures are present and there is no `active_now`, rows are sorted by the last hour first and show it in a column;
   - a conversation over 300K tokens shows its size ("620K") on its row, because every step re-reads it;
-  - **By thread** (when the file has `by_thread`): one thin stacked bar with the three largest threads labelled;
-  - the split by source: "You 34% · helper agents 11% · background 12%" (sessions you ran, helper agents they started, scheduled and headless runs);
+  - a cache clock on a row whose file has `cache_expires_at`: **cache 23m** while the conversation's cache is warm (orange under 15 minutes), then **cold · +0.4%**, what its next message costs once cold (`cold_restart_pct`). "Now" rows always show it; "This week" rows only when `last_call_at` is within 4 hours. It is a clock, not advice. Why it is worth seeing, from measured logs: coming back to a conversation within the hour missed the cache on about 1 to 2 turns in 100, after the hour on 90 to 100 in 100, and those rebuilds were about an eighth of interactive use;
+  - **By thread** (when the file has `by_thread`): up to four rows like the session rows, largest first, the rest as "other";
+  - the split by source: "you 33% · helpers 11% · background 11%" (sessions you ran, helper agents they started, scheduled and headless runs), scaled so the three add up to the meter's percent;
   - **Week so far**: a small line of this week's own readings, with the pace to the reset dashed. The app keeps the last 14 days of its own weekly readings in `~/Library/Application Support/Claude Usage Bar/history.json`; with fewer than 3 readings over 6 hours this week it draws nothing.
 
 It starts closed and remembers open or closed per account. The bar's length is still Claude's own meter; everything from the breakdown file is an estimate from logs and is labelled as one. A file whose `generated_at` is more than 45 minutes old is treated as stale: the row says how old the estimate is and shows none of its numbers.
@@ -158,7 +160,7 @@ The file's shape (all times are epoch seconds; "points" are estimated percentage
 }
 ```
 
-`generated_at` and an `accounts` list are required; without them the file is ignored. `rate_per_hour`, `by_thread` and `active_now` are optional, as are a session's `last_hour` (% of the week in the last hour), `context_tokens`, `last_call_at` and `session_id`; a file without them draws exactly as one always did. In an entry only `name` is required, and anything left out (or `null`) is left out of the row; an empty or missing session list says so when opened. `by_source` keys `desktop`, `subagents` and `fleet` are shown as "you", "helper agents" and "background"; other keys are shown as written. Model families other than the four above get a grey segment. `slot`, `week_pct`, `resets_at`, `est_points` and `full_eta` are accepted but not shown: the app uses its own reading for the weekly figure and its run-out time, so there is one run-out time, not two.
+`generated_at` and an `accounts` list are required; without them the file is ignored. `rate_per_hour`, `by_thread` and `active_now` are optional, as are a session's `last_hour` (% of the week in the last hour), `context_tokens`, `last_call_at`, `session_id`, `cache_expires_at` (epoch seconds) and `cold_restart_pct`; a file without them draws exactly as one always did. In an entry only `name` is required, and anything left out (or `null`) is left out of the row; an empty or missing session list says so when opened. `by_source` keys `desktop`, `subagents` and `fleet` are shown as "you", "helpers" and "background"; other keys are shown as written. Model families other than the four above get a grey segment. `slot`, `week_pct`, `resets_at`, `est_points` and `full_eta` are accepted but not shown: the app uses its own reading for the weekly figure and its run-out time, so there is one run-out time, not two.
 
 The file is re-read every 30 seconds and whenever you open the panel.
 
@@ -174,7 +176,7 @@ Click the gear in the panel to choose: used or left, which accounts appear in th
 
 ## Checking it
 
-`ClaudeUsageBar --selftest` checks, on fixed inputs and a fixed clock, the roles-file, usage-file and breakdown-file parsing, the status rules (including the 6-hour line between "tight" and "runs out early"), the time wording, the tags, the folding and sorting of sessions, the history file and line, the pace maths, and that a breakdown file without the optional fields draws pixel for pixel as it does with them absent. It exits 1 if any case fails.
+`ClaudeUsageBar --selftest` checks, on fixed inputs and a fixed clock, the roles-file, usage-file and breakdown-file parsing, the status rules (including the 6-hour line between "tight" and "runs out early"), the time wording and its 15-minute rounding, the tags, the cache clock, the source split adding up to the meter, the thread rows, the folding and sorting of sessions, the history file and line, the pace maths, and that a breakdown file without the optional fields draws pixel for pixel as it does with them absent. It exits 1 if any case fails.
 
 `ClaudeUsageBar --snapshot <dir>` takes live readings and renders the panel and settings, dark and light, to PNGs (and, with a breakdown file, the panel with every "What's using it" open, as `panel-expanded-*.png`). Two options let you render from fixture files instead of your own setup:
 
