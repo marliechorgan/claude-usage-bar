@@ -2061,14 +2061,14 @@ func selftest() -> Int32 {
     expect("usage file: no weekly figure is ignored", readUsageFile(file("noweek.json", #"{"at_epoch": 1794700000}"#)) == nil)
     expect("usage file: junk is ignored", readUsageFile(file("junk.json", "not json")) == nil)
     expect("usage file: missing file is ignored", readUsageFile("\(dir)/absent.json") == nil)
-    let bd = readBreakdownFile(file("bd.json", #"{"generated_at": 1893800000, "accounts": [{"name": "Side Project", "week_pct": 46, "by_model": {"sonnet": 6.3, "Fable": 17.3, "mystery": 1, "haiku": 0}, "by_source": {"desktop": 20, "fleet": 3}, "fable_points": 17.3, "fable_cap": 50, "fable_cap_eta": null, "full_eta": 1893900000, "top_sessions": [{"title": "Research notes", "points": 4.3, "model": "Fable"}, {"title": "", "points": 1}, {"title": "no points"}]}, {"week_pct": 3}]}"#))
+    let bd = readBreakdownFile(file("bd.json", #"{"generated_at": 1893800000, "accounts": [{"name": "Side Project", "week_pct": 46, "by_model": {"sonnet": 6.3, "Fable": 17.3, "mystery": 1, "haiku": 0}, "by_source": {"desktop": 20, "fleet": 3}, "fable_points": 17.3, "fable_cap": 50, "fable_cap_eta": null, "full_eta": 1893900000, "top_sessions": [{"title": "Draft report", "points": 4.3, "model": "Fable"}, {"title": "", "points": 1}, {"title": "no points"}]}, {"week_pct": 3}]}"#))
     expect("breakdown: read, nameless entry skipped", bd?.accounts.count == 1 && bd?.generatedAt == Date(timeIntervalSince1970: 1893800000))
     expect("breakdown: name matched ignoring case and spaces", bd?.entry(for: " side project") != nil && bd?.entry(for: "Work") == nil)
     let e = bd?.entry(for: "Side Project")
     expect("breakdown: models in family order, others after", e?.byModel.map(\.family) == ["fable", "sonnet", "haiku", "mystery"])
     expect("breakdown: null eta absent, full eta read", e?.fableCapEta == nil && e?.fullEta == Date(timeIntervalSince1970: 1893900000))
     expect("breakdown: sessions without points dropped, empty title named",
-           e?.topSessions.map(\.title) == ["Research notes", "Untitled session"] && e?.topSessions.first?.model == "fable")
+           e?.topSessions.map(\.title) == ["Draft report", "Untitled session"] && e?.topSessions.first?.model == "fable")
     expect("breakdown: missing source absent, not zero", e?.bySource["subagents"] == nil && e?.bySource["fleet"] == 3)
     expect("breakdown: old file is stale", bd?.isStale(at: Date(timeIntervalSince1970: 1893800000 + 46 * 60)) == true
            && bd?.isStale(at: Date(timeIntervalSince1970: 1893800000 + 44 * 60)) == false)
@@ -2207,10 +2207,10 @@ func selftest() -> Int32 {
            fableCap: 50, fableCapEta: nil, fullEta: nil, topSessions: [])).usedPct == 70)
 
     func s(_ t: String, _ p: Double, _ m: String = "fable", last: Double? = nil) -> SessionUse { SessionUse(title: t, points: p, model: m, lastHour: last) }
-    let grouped = useRows([s("Research notes", 6.8), s("fleet: run-1", 1.0, "sonnet"), s("fleet: run-2", 0.7, "sonnet"), s("Inbox", 3.0, "haiku")])
-    expect("rows: background runs fold into one row", grouped.map(\.title) == ["Research notes", "Inbox", "Background work"]
+    let grouped = useRows([s("Draft report", 6.8), s("fleet: run-1", 1.0, "sonnet"), s("fleet: run-2", 0.7, "sonnet"), s("Inbox", 3.0, "haiku")])
+    expect("rows: background runs fold into one row", grouped.map(\.title) == ["Draft report", "Inbox", "Background work"]
            && grouped.last?.runs.count == 2 && abs((grouped.last?.points ?? 0) - 1.7) < 0.001 && grouped.last?.model == "sonnet")
-    let many = useRows((1...8).map { s("Fleet: run-\($0)", 1.5) } + [s("Research notes", 6.8)])
+    let many = useRows((1...8).map { s("Fleet: run-\($0)", 1.5) } + [s("Draft report", 6.8)])
     expect("rows: eight background runs outweigh one session", many.first?.title == "Background work" && many.first?.runs.count == 8)
     expect("rows: only a leading fleet: is background, any case, spaces trimmed",
            useRows([s(" FLEET: a", 1), s("Fix fleet: bug", 2)]).map(\.title) == ["Fix fleet: bug", "Background work"]
@@ -2223,8 +2223,8 @@ func selftest() -> Int32 {
     let w24 = (String(longTitle.prefix(24)) as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium)]).width
     expect("rows: a title gets room for at least 24 characters on its own line",
            w24 <= titleRoom(valueWidth: 48, lastColumn: false) && w24 <= titleRoom(valueWidth: 36, lastColumn: true))
-    let dupRows = useRows([s("Onboarding redesign", 7, "sonnet"), s("Onboarding redesign", 5), s("Research notes", 4), s("fleet: a", 1), s("fleet: b", 1)])
-    expect("rows: colliding titles are found, groups aside", collidingTitles(dupRows) == ["Onboarding redesign"]
+    let dupRows = useRows([s("Docs review", 7, "sonnet"), s("Docs review", 5), s("Draft report", 4), s("fleet: a", 1), s("fleet: b", 1)])
+    expect("rows: colliding titles are found, groups aside", collidingTitles(dupRows) == ["Docs review"]
            && collidingTitles(useRows([s("A", 1), s("B", 2)])).isEmpty)
     expect("source split: scaled to the meter, in whole percents", sourceLine(["desktop": 34, "subagents": 11, "fleet": 12], meter: 55)
            == "you 33% · helpers 11% · background 11%")

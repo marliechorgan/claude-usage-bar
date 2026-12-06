@@ -151,10 +151,10 @@ The file's shape (all times are epoch seconds; "points" are estimated percentage
       "fable_cap": 50,
       "fable_cap_eta": 1893990000,
       "full_eta": null,
-      "top_sessions": [ { "title": "Research notes", "points": 4.3, "model": "fable" } ],
+      "top_sessions": [ { "title": "Draft report", "points": 4.3, "model": "fable" } ],
       "rate_per_hour": 3.1,
       "by_thread": { "Onboarding": 21.0, "Data pipeline": 12.0 },
-      "active_now": [ { "title": "Research notes", "points": 4.3, "model": "fable", "last_hour": 1.2 } ]
+      "active_now": [ { "title": "Draft report", "points": 4.3, "model": "fable", "last_hour": 1.2 } ]
     }
   ]
 }
