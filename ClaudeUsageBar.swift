@@ -16,7 +16,11 @@
 // Accounts: ~/.config/claude-usage-bar/accounts.json (see accounts.example.json). With no file,
 // it shows one account: your normal `claude` login.
 //
+// What's using it (optional): `breakdown_file` in the config names a JSON file another tool writes with
+// an estimate, from Claude Code's logs, of what used each account's week (see readBreakdownFile).
+//
 // Build + install: ./build.sh   ·   Render the panel to PNGs: ClaudeUsageBar --snapshot <dir>
+//   [--config <file>] [--breakdown <file>]   (with --config: fixture readings only, no checks)
 // Check the parsing and pace maths: ClaudeUsageBar --selftest
 
 import AppKit
@@ -56,9 +60,20 @@ struct RoleSource {
 }
 
 let home = FileManager.default.homeDirectoryForCurrentUser.path
-let configPath = ProcessInfo.processInfo.environment["CLAUDE_USAGE_BAR_CONFIG"] ?? "\(home)/.config/claude-usage-bar/accounts.json"
+/// The value after a command-line flag, `--flag value`, with ~ expanded.
+func argValue(_ flag: String) -> String? {
+    let args = CommandLine.arguments
+    guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+    return NSString(string: args[i + 1]).expandingTildeInPath
+}
+let configPath = argValue("--config") ?? ProcessInfo.processInfo.environment["CLAUDE_USAGE_BAR_CONFIG"]
+    ?? "\(home)/.config/claude-usage-bar/accounts.json"
 let (accounts, configProblem) = loadAccounts(configPath)
 let roleSource = loadRoleSource(configPath)
+/// Optional file another tool writes with an estimate of what is using each account's week (see readBreakdownFile).
+let breakdownPath = argValue("--breakdown") ?? loadBreakdownPath(configPath)
+/// A breakdown older than this is not shown as current.
+let breakdownMaxAge: TimeInterval = 45 * 60
 let lowPercent = 25.0
 /// Oldest a reading may get before the app checks that account again: open panel, closed panel.
 /// 2 minutes is what "live" needs while you look; 15 minutes keeps the menu-bar numbers within a
@@ -68,6 +83,13 @@ let maxAgeClosed: TimeInterval = 15 * 60
 let failedRetry: TimeInterval = 10 * 60   // after a failed check, wait this long before trying that account again
 let weekWindow: TimeInterval = 7 * 24 * 3600
 let fiveHourWindow: TimeInterval = 5 * 3600
+
+func loadBreakdownPath(_ path: String) -> String? {
+    guard let data = FileManager.default.contents(atPath: path),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let file = json["breakdown_file"] as? String, !file.isEmpty else { return nil }
+    return NSString(string: file).expandingTildeInPath
+}
 
 func loadRoleSource(_ path: String) -> RoleSource? {
     guard let data = FileManager.default.contents(atPath: path),
@@ -222,6 +244,115 @@ func readUsageFile(_ path: String) -> Reading? {
                    takenAt: Date(timeIntervalSince1970: at), source: .file(path))
 }
 
+// MARK: - What's using it (optional breakdown file)
+
+/// One session's estimated share of an account's week.
+struct SessionUse {
+    let title: String
+    let points: Double
+    let model: String
+}
+
+/// One account's estimated split of its week, from a breakdown file another tool writes from
+/// Claude Code's logs. "Points" are estimated percentage points of the weekly limit. The weekly
+/// bar stays the real meter; everything here is an estimate.
+struct Breakdown {
+    let name: String
+    let weekPct: Double?
+    let byModel: [(family: String, points: Double)]   // known families first, then any others by name
+    let bySource: [String: Double]
+    let fablePoints: Double?
+    let fableCap: Double?
+    let fableCapEta: Date?
+    let fullEta: Date?
+    let topSessions: [SessionUse]
+}
+
+struct BreakdownFile {
+    let generatedAt: Date
+    let accounts: [Breakdown]
+    func entry(for name: String) -> Breakdown? {
+        let key = name.trimmingCharacters(in: .whitespaces).lowercased()
+        return accounts.first { $0.name.trimmingCharacters(in: .whitespaces).lowercased() == key }
+    }
+    var ageMinutes: Double { max(0, Date().timeIntervalSince(generatedAt)) / 60 }
+    func isStale(at now: Date = Date()) -> Bool { now.timeIntervalSince(generatedAt) > breakdownMaxAge }
+}
+
+let modelFamilies = ["fable", "opus", "sonnet", "haiku"]
+func modelColor(_ family: String) -> Color {
+    switch family.lowercased() {
+    case "fable": return .purple
+    case "opus": return .blue
+    case "sonnet": return .teal
+    case "haiku": return .brown   // not pink or red: red already means "out" in this panel
+    default: return .gray
+    }
+}
+func modelName(_ family: String) -> String { family.prefix(1).uppercased() + family.dropFirst().lowercased() }
+
+/// Reads a breakdown file:
+/// {"generated_at": <epoch>, "accounts": [{"name": "…", "week_pct": 46, "est_points": 29,
+///   "by_model": {"fable": 17.3, …}, "by_source": {"desktop": …, "subagents": …, "fleet": …},
+///   "fable_points": 17.3, "fable_cap": 50, "fable_cap_eta": <epoch|null>, "full_eta": <epoch|null>,
+///   "top_sessions": [{"title": "…", "points": 4.3, "model": "fable"}]}]}
+/// A file that is missing, isn't JSON, or has no generated_at or accounts list gives nil, and the
+/// panel looks exactly as it does without one. An entry with no name is skipped; other missing
+/// fields are left out of the panel rather than shown as zero.
+func readBreakdownFile(_ path: String) -> BreakdownFile? {
+    guard let data = FileManager.default.contents(atPath: path),
+          let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let at = (d["generated_at"] as? NSNumber)?.doubleValue, at > 0,
+          let rows = d["accounts"] as? [[String: Any]] else { return nil }
+    func num(_ row: [String: Any], _ key: String) -> Double? { (row[key] as? NSNumber)?.doubleValue }
+    func date(_ row: [String: Any], _ key: String) -> Date? { num(row, key).map { Date(timeIntervalSince1970: $0) } }
+    func split(_ row: [String: Any], _ key: String) -> [String: Double] {
+        var out: [String: Double] = [:]
+        for (k, v) in row[key] as? [String: Any] ?? [:] { if let n = (v as? NSNumber)?.doubleValue { out[k.lowercased()] = n } }
+        return out
+    }
+    let list: [Breakdown] = rows.compactMap { row in
+        guard let name = row["name"] as? String, !name.isEmpty else { return nil }
+        let models = split(row, "by_model")
+        let order = modelFamilies + models.keys.filter { !modelFamilies.contains($0) }.sorted()
+        let sessions = (row["top_sessions"] as? [[String: Any]] ?? []).compactMap { s -> SessionUse? in
+            guard let p = num(s, "points") else { return nil }
+            let title = (s["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled session"
+            return SessionUse(title: title, points: p, model: (s["model"] as? String ?? "").lowercased())
+        }
+        return Breakdown(name: name, weekPct: num(row, "week_pct"),
+                         byModel: order.compactMap { f in models[f].map { (f, $0) } },
+                         bySource: split(row, "by_source"), fablePoints: num(row, "fable_points"),
+                         fableCap: num(row, "fable_cap"), fableCapEta: date(row, "fable_cap_eta"),
+                         fullEta: date(row, "full_eta"), topSessions: sessions)
+    }
+    return BreakdownFile(generatedAt: Date(timeIntervalSince1970: at), accounts: list)
+}
+
+/// The Fable line under the weekly bar, as pieces joined by " · ". A Fable cap within a day leads, in
+/// the warning colour; otherwise "Fable 17 of 50 · week full ~Mon 19:40". Empty when there's nothing to say.
+func fableLine(_ b: Breakdown, at now: Date = Date()) -> [(text: String, color: Color?)] {
+    var parts: [(String, Color?)] = []
+    let used = b.fablePoints.map { Int($0.rounded()) }
+    let cap = b.fableCap.map { Int($0.rounded()) }
+    let amount = used.map { u in cap.map { "\(u) of \($0)" } ?? "\(u)" }
+    if let eta = b.fableCapEta, eta.timeIntervalSince(now) <= 24 * 3600 {
+        parts.append((eta <= now ? "Fable cap reached" : "Fable cap ~\(resetText(eta))", .orange))
+        if let amount { parts.append((amount, nil)) }
+        return parts
+    }
+    if let amount { parts.append(("Fable \(amount)", nil)) }
+    if let full = b.fullEta, full > now { parts.append(("week full ~\(resetText(full))", nil)) }
+    return parts
+}
+
+/// Plain names for the by_source keys the companion tool writes; other keys are shown as written.
+let sourceNames: [(key: String, label: String, help: String)] = [
+    ("desktop", "Your sessions", "Sessions you ran yourself"),
+    ("subagents", "Their helpers", "Helper agents those sessions started"),
+    ("fleet", "Background runs", "Scheduled and headless runs"),
+]
+
 /// Finds the Claude Code CLI. Apps started from Finder get a bare PATH, so look in the usual places,
 /// then ask a login shell.
 func findClaude() -> String? {
@@ -371,6 +502,7 @@ final class Model: ObservableObject {
     @Published var running: [String: pid_t] = [:]
     @Published var checking: Set<String> = []
     @Published var roles: [String: [String]] = [:]
+    @Published var breakdown: BreakdownFile?
     private var lastAttempt: [String: Date] = [:]
 
     var refreshing: Bool { !checking.isEmpty }
@@ -388,8 +520,10 @@ final class Model: ObservableObject {
         return s.prefix(1).uppercased() + s.dropFirst()
     }
 
-    /// Takes any usage_file reading that is newer than what's on screen. Reading a file costs nothing.
+    /// Takes any usage_file reading that is newer than what's on screen, and re-reads the breakdown
+    /// file. Reading a file costs nothing.
     func loadFiles() {
+        breakdown = breakdownPath.flatMap(readBreakdownFile)
         for a in accounts {
             guard let f = a.usageFile, let r = readUsageFile(f), r.takenAt <= Date().addingTimeInterval(60) else { continue }
             if r.takenAt > (readings[a.id]?.takenAt ?? .distantPast) { readings[a.id] = r }
@@ -435,6 +569,12 @@ final class Model: ObservableObject {
             self.reloadRunning()
             done?()
         }
+    }
+
+    /// The account's breakdown entry, if there is one; `stale` when the file is too old to show as current.
+    func breakdown(for a: Account) -> (entry: Breakdown, stale: Bool)? {
+        guard let file = breakdown, let entry = file.entry(for: a.name) else { return nil }
+        return (entry, file.isStale())
     }
 
     /// One line per group in which an account is nearly out and another in the same group isn't.
@@ -660,11 +800,143 @@ struct LimitRow: View {
     }
 }
 
+/// A thin bar under the weekly bar: what used the week, split by model family. In "used" mode it spans
+/// the used part of the weekly bar above it; in "left" mode, the whole width (shares of what's used).
+struct SplitRow: View {
+    let parts: [(family: String, points: Double)]
+    let span: Double   // 0–1
+    var body: some View {
+        let shown = parts.filter { $0.points > 0 }
+        let total = shown.map(\.points).reduce(0, +)
+        HStack(spacing: Metrics.gap) {
+            Color.clear.frame(width: Metrics.labelColumn, height: 3)
+            GeometryReader { g in
+                HStack(spacing: 0) {
+                    ForEach(shown, id: \.family) { p in
+                        modelColor(p.family).frame(width: total > 0 ? g.size.width * min(1, max(0, span)) * p.points / total : 0)
+                    }
+                }
+                .clipShape(Capsule())
+            }
+            .frame(height: 3)
+            Color.clear.frame(width: Metrics.percentColumn, height: 3)
+        }
+        .help("Estimated from logs, by model: " + shown.map { "\(modelName($0.family)) \(Int(($0.points / max(total, 0.001) * 100).rounded()))%" }
+            .joined(separator: ", ") + ". The bar above is Claude's own meter.")
+    }
+}
+
+/// The Fable line and the "What's using it" disclosure for one account. Collapsed by default; the
+/// open state is remembered per account name.
+struct BreakdownSection: View {
+    let entry: Breakdown
+    let stale: Bool
+    let fileAge: Double
+    let forceOpen: Bool?
+    @AppStorage private var stored: Bool
+
+    init(account: Account, entry: Breakdown, stale: Bool, fileAge: Double, forceOpen: Bool? = nil) {
+        self.entry = entry
+        self.stale = stale
+        self.fileAge = fileAge
+        self.forceOpen = forceOpen
+        _stored = AppStorage(wrappedValue: false, "breakdown.open.\(account.name)")
+    }
+
+    var body: some View {
+        if stale {
+            Text("Usage split hidden: last estimate \(ageText(fileAge))")
+                .font(.system(size: 10)).foregroundStyle(.secondary)
+                .help("The breakdown file hasn't been updated in over 45 minutes, so its numbers aren't shown as current.")
+        } else {
+            let open = forceOpen ?? stored
+            VStack(alignment: .leading, spacing: 4) {
+                Button { stored.toggle() } label: {
+                    HStack(spacing: 4) {
+                        lineText.font(.system(size: 10.5)).monospacedDigit().lineLimit(1)
+                        Spacer(minLength: 4)
+                        Image(systemName: open ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(lineHelp + "\n" + (open ? "Click to hide what's using it" : "Click to see what's using it"))
+                if open { details }
+            }
+        }
+    }
+
+    var lineText: Text {
+        let parts = fableLine(entry)
+        guard !parts.isEmpty else { return Text("What's using it").foregroundStyle(.secondary) }
+        var t = Text("")
+        for (i, p) in parts.enumerated() {
+            if i > 0 { t = t + Text(" · ").foregroundStyle(.tertiary) }
+            t = t + Text(p.text).foregroundStyle(p.color ?? .secondary).fontWeight(p.color == nil ? .regular : .medium)
+        }
+        return t
+    }
+
+    var lineHelp: String {
+        var lines = ["Estimated from Claude Code's logs, \(ageText(fileAge)). The weekly bar is Claude's own meter."]
+        if let p = entry.fablePoints {
+            lines.append("Fable has used about \(Int(p.rounded()))" + (entry.fableCap.map { " of its \(Int($0.rounded()))-point weekly cap" } ?? " points") + ".")
+        }
+        if let eta = entry.fableCapEta { lines.append("At this rate Fable hits its cap ~\(resetText(eta)).") }
+        if let full = entry.fullEta { lines.append("At this rate the week is full ~\(resetText(full)).") }
+        return lines.joined(separator: "\n")
+    }
+
+    var details: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text("WHAT'S USING IT").font(.system(size: 9, weight: .semibold))
+                Spacer()
+                Text("est. % of week").font(.system(size: 9))
+            }
+            .foregroundStyle(.secondary)
+            .help("Estimated from logs: each figure is roughly how many percentage points of the weekly limit it used.")
+            ForEach(Array(entry.topSessions.prefix(5).enumerated()), id: \.offset) { _, s in
+                HStack(spacing: 6) {
+                    Circle().fill(modelColor(s.model)).frame(width: 6, height: 6)
+                    Text(s.title).lineLimit(1).truncationMode(.tail).help(s.title)
+                    Spacer(minLength: 6)
+                    Text(s.model.isEmpty ? "" : modelName(s.model)).foregroundStyle(.secondary)
+                    Text(String(format: "%.1f", s.points)).monospacedDigit().foregroundStyle(.secondary)
+                        .frame(width: 28, alignment: .trailing)
+                }
+                .font(.system(size: 10.5))
+            }
+            if entry.topSessions.isEmpty {
+                Text("No sessions in the logs this week").font(.system(size: 10.5)).foregroundStyle(.secondary)
+            }
+            let sources = sourceNames.compactMap { s in entry.bySource[s.key].map { (s.label, s.help, $0) } }
+                + entry.bySource.keys.filter { k in !sourceNames.contains { $0.key == k } }.sorted()
+                    .map { (modelName($0), "", entry.bySource[$0] ?? 0) }
+            if !sources.isEmpty {
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(sources, id: \.0) { label, help, value in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(label).font(.system(size: 9.5)).foregroundStyle(.secondary)
+                            Text("\(Int(value.rounded()))").font(.system(size: 10.5)).monospacedDigit()
+                        }
+                        .help(help.isEmpty ? "Estimated from logs" : "\(help), estimated from logs")
+                    }
+                }
+                .padding(.top, 3)
+            }
+        }
+        .padding(.top, 2)
+    }
+}
+
 struct AccountCard: View {
     let account: Account
     @ObservedObject var model: Model
     let showFiveHour: Bool
     let showResets: Bool
+    var forceOpen: Bool? = nil
     let onOpen: () -> Void
     @State private var hover = false
 
@@ -675,6 +947,7 @@ struct AccountCard: View {
         let checking = model.checking.contains(account.id)
         let status = reading.map { statusLine($0, fiveHour: showFiveHour, resets: showResets) }
         let stale = reading.map { $0.ageMinutes >= 20 } ?? false
+        let split = model.breakdown(for: account)
         HStack(alignment: .top, spacing: 10) {
             Group {
                 if let icon = appIcon(account) {
@@ -698,11 +971,20 @@ struct AccountCard: View {
                     }
                 }
                 if let r = reading {
-                    if let w = r.week { LimitRow(label: "Week", limit: w) }
+                    if let w = r.week {
+                        LimitRow(label: "Week", limit: w)
+                        if let split, !split.stale {
+                            SplitRow(parts: split.entry.byModel, span: showUsed() ? w.used / 100 : 1).padding(.top, -4)
+                        }
+                    }
                     if showFiveHour, let f = r.fiveHour { LimitRow(label: "5h", limit: f) }
                     if stale { Text("Reading \(ageText(r.ageMinutes))").font(.system(size: 10)).foregroundStyle(.tertiary) }
                 } else if problem == nil {
                     Text(checking ? "Checking…" : "No reading yet").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                }
+                if let split {
+                    BreakdownSection(account: account, entry: split.entry, stale: split.stale,
+                                     fileAge: model.breakdown?.ageMinutes ?? 0, forceOpen: forceOpen)
                 }
                 if let problem {
                     Label(problem, systemImage: "exclamationmark.triangle")
@@ -837,12 +1119,24 @@ struct PanelView: View {
     @AppStorage("panel.resets") private var showResets = true
     @AppStorage("display.mode") private var displayMode = "used"
     @State private var showSettings: Bool
+    let forceOpen: Bool?
     let onOpen: (Account) -> Void
 
-    init(model: Model, showSettings: Bool = false, onOpen: @escaping (Account) -> Void) {
+    init(model: Model, showSettings: Bool = false, forceOpen: Bool? = nil, onOpen: @escaping (Account) -> Void) {
         self.model = model
         self.onOpen = onOpen
+        self.forceOpen = forceOpen
         _showSettings = State(initialValue: showSettings)
+    }
+
+    /// Model families drawn in any account's split bar, for the one legend under the accounts.
+    var legendFamilies: [String] {
+        var found: [String] = []
+        for a in accounts {
+            guard let s = model.breakdown(for: a), !s.stale, model.readings[a.id]?.week != nil else { continue }
+            for p in s.entry.byModel where p.points > 0 && !found.contains(p.family) { found.append(p.family) }
+        }
+        return found
     }
 
     var body: some View {
@@ -892,8 +1186,26 @@ struct PanelView: View {
                         if i > 0, accounts[i - 1].panelSection != a.panelSection {
                             Divider().padding(.vertical, 4).padding(.horizontal, 8)
                         }
-                        AccountCard(account: a, model: model, showFiveHour: showFiveHour, showResets: showResets) { onOpen(a) }
+                        AccountCard(account: a, model: model, showFiveHour: showFiveHour, showResets: showResets,
+                                    forceOpen: forceOpen) { onOpen(a) }
                     }
+                }
+                let families = legendFamilies
+                if !families.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(families, id: \.self) { f in
+                            HStack(spacing: 3) {
+                                Capsule().fill(modelColor(f)).frame(width: 9, height: 4)
+                                Text(modelName(f))
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Text("estimated from logs").lineLimit(1).fixedSize()
+                    }
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .help("The thin bar under each weekly bar splits what's used by model. It is estimated from Claude Code's logs; the weekly bar itself is Claude's own meter.")
                 }
             }
         }
@@ -973,18 +1285,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 }
 
-/// Fetches live numbers, then renders the panel and settings, dark and light, to PNGs.
+/// Fetches live numbers, then renders the panel and settings, dark and light, to PNGs. With
+/// `--config <file>` it renders that file's accounts from their usage_file readings only: no Claude
+/// Code check and no network, so fixture files can be rendered safely. With a breakdown file it also
+/// renders the panel with every "What's using it" section open (panel-expanded-*.png).
 func snapshot(to dir: String) {
     let model = Model()
     model.reloadRoles()
     model.loadFiles()
-    let done = DispatchSemaphore(value: 0)
-    DispatchQueue.main.async { model.check(accounts) { done.signal() } }
-    while done.wait(timeout: .now()) == .timedOut { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+    if argValue("--config") == nil {
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async { model.check(accounts) { done.signal() } }
+        while done.wait(timeout: .now()) == .timedOut { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+    }
+    var views: [(String, Bool, Bool?)] = [("panel", false, false), ("settings", true, nil)]
+    if model.breakdown != nil { views.append(("panel-expanded", false, true)) }
     for (look, scheme, appearance, bg) in [("dark", ColorScheme.dark, NSAppearance.Name.darkAqua, Color(white: 0.16)),
                                            ("light", ColorScheme.light, NSAppearance.Name.aqua, Color(white: 0.94))] {
-        for (name, settings) in [("panel", false), ("settings", true)] {
-            let view = NSHostingView(rootView: PanelView(model: model, showSettings: settings) { _ in }
+        for (name, settings, open) in views {
+            let view = NSHostingView(rootView: PanelView(model: model, showSettings: settings, forceOpen: open) { _ in }
                 .background(bg)
                 .environment(\.colorScheme, scheme))
             view.appearance = NSAppearance(named: appearance)
@@ -1060,9 +1379,37 @@ func selftest() -> Int32 {
     expect("usage file: no weekly figure is ignored", readUsageFile(file("noweek.json", #"{"at_epoch": 1794700000}"#)) == nil)
     expect("usage file: junk is ignored", readUsageFile(file("junk.json", "not json")) == nil)
     expect("usage file: missing file is ignored", readUsageFile("\(dir)/absent.json") == nil)
+    let bd = readBreakdownFile(file("bd.json", #"{"generated_at": 1893800000, "accounts": [{"name": "Side Project", "week_pct": 46, "by_model": {"sonnet": 6.3, "Fable": 17.3, "mystery": 1, "haiku": 0}, "by_source": {"desktop": 20, "fleet": 3}, "fable_points": 17.3, "fable_cap": 50, "fable_cap_eta": null, "full_eta": 1893900000, "top_sessions": [{"title": "Research notes", "points": 4.3, "model": "Fable"}, {"title": "", "points": 1}, {"title": "no points"}]}, {"week_pct": 3}]}"#))
+    expect("breakdown: read, nameless entry skipped", bd?.accounts.count == 1 && bd?.generatedAt == Date(timeIntervalSince1970: 1893800000))
+    expect("breakdown: name matched ignoring case and spaces", bd?.entry(for: " side project") != nil && bd?.entry(for: "Work") == nil)
+    let e = bd?.entry(for: "Side Project")
+    expect("breakdown: models in family order, others after", e?.byModel.map(\.family) == ["fable", "sonnet", "haiku", "mystery"])
+    expect("breakdown: null eta absent, full eta read", e?.fableCapEta == nil && e?.fullEta == Date(timeIntervalSince1970: 1893900000))
+    expect("breakdown: sessions without points dropped, empty title named",
+           e?.topSessions.map(\.title) == ["Research notes", "Untitled session"] && e?.topSessions.first?.model == "fable")
+    expect("breakdown: missing source absent, not zero", e?.bySource["subagents"] == nil && e?.bySource["fleet"] == 3)
+    expect("breakdown: old file is stale", bd?.isStale(at: Date(timeIntervalSince1970: 1893800000 + 46 * 60)) == true
+           && bd?.isStale(at: Date(timeIntervalSince1970: 1893800000 + 44 * 60)) == false)
+    expect("breakdown: junk is ignored", readBreakdownFile(file("bdjunk.json", "{\"generated_at\": 1893800000, \"accounts\": [")) == nil)
+    expect("breakdown: no generated_at is ignored", readBreakdownFile(file("bdnoage.json", #"{"accounts": []}"#)) == nil)
+    expect("breakdown: accounts not a list is ignored", readBreakdownFile(file("bdshape.json", #"{"generated_at": 1, "accounts": {}}"#)) == nil)
+    expect("breakdown: missing file is ignored", readBreakdownFile("\(dir)/absent-bd.json") == nil)
     try? FileManager.default.removeItem(atPath: dir)
 
     let now = Date()
+    func entry(points: Double?, cap: Double?, capEta: Date?, full: Date?) -> Breakdown {
+        Breakdown(name: "x", weekPct: nil, byModel: [], bySource: [:], fablePoints: points, fableCap: cap,
+                  fableCapEta: capEta, fullEta: full, topSessions: [])
+    }
+    let full = now.addingTimeInterval(2 * 86400)
+    expect("fable line: normal", fableLine(entry(points: 17.3, cap: 50, capEta: now.addingTimeInterval(3 * 86400), full: full), at: now).map(\.text)
+           == ["Fable 17 of 50", "week full ~\(resetText(full))"])
+    let nearCap = fableLine(entry(points: 47, cap: 50, capEta: now.addingTimeInterval(5 * 3600), full: full), at: now)
+    expect("fable line: cap within a day leads, in warning colour",
+           nearCap.map(\.text) == ["Fable cap ~\(resetText(now.addingTimeInterval(5 * 3600)))", "47 of 50"] && nearCap.first?.color == .orange)
+    expect("fable line: cap passed says reached", fableLine(entry(points: 50, cap: 50, capEta: now.addingTimeInterval(-60), full: nil), at: now).first?.text == "Fable cap reached")
+    expect("fable line: nothing known is empty", fableLine(entry(points: nil, cap: nil, capEta: nil, full: nil), at: now).isEmpty)
+    expect("fable line: past full eta dropped", fableLine(entry(points: 3, cap: nil, capEta: nil, full: now.addingTimeInterval(-60)), at: now).map(\.text) == ["Fable 3"])
     let half = Limit(left: 40, resetsAt: now.addingTimeInterval(weekWindow / 2))
     expect("pace: half way through the week", abs((half.through(at: now) ?? -1) - 0.5) < 0.0001)
     expect("pace: 60 used at half way is 10 over", abs((half.paceGap(at: now) ?? 0) - 10) < 0.01)
