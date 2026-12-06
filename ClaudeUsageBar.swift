@@ -10,8 +10,8 @@
 // it runs fewer turns of its own.
 //
 // Freshness: while the panel is open no reading is more than about 2 minutes old; while it is
-// closed each account is checked when its newest reading passes 15 minutes. Each card says how old
-// its own reading is.
+// closed each account is checked when its newest reading passes 15 minutes. A reading over 20
+// minutes old says so under its row.
 //
 // Accounts: ~/.config/claude-usage-bar/accounts.json (see accounts.example.json). With no file,
 // it shows one account: your normal `claude` login.
@@ -150,7 +150,7 @@ func roleLabels(_ source: RoleSource, text: String, for list: [Account] = accoun
 
 func loadAccounts(_ path: String) -> ([Account], String?) {
     let fallback = [Account(id: "default", name: "Claude", subtitle: "claude login", glyph: "✳︎", symbol: "sparkle",
-                            tint: .orange, letter: "C", configDir: nil, tokenFile: nil, desktopProfile: nil)]
+                            tint: Ink.ink, letter: "C", configDir: nil, tokenFile: nil, desktopProfile: nil)]
     guard let data = FileManager.default.contents(atPath: path) else { return (fallback, nil) }
     guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let rows = json["accounts"] as? [[String: Any]], !rows.isEmpty else {
@@ -167,7 +167,7 @@ func loadAccounts(_ path: String) -> ([Account], String?) {
         let dir = text("config_dir").map { NSString(string: $0).expandingTildeInPath }
         list.append(Account(id: "\(i)", name: name, subtitle: text("subtitle") ?? "",
                             glyph: text("glyph") ?? String(name.prefix(1)), symbol: text("symbol") ?? "circle.fill",
-                            tint: tints[text("tint") ?? ""] ?? .gray, letter: String(name.prefix(1)).uppercased(),
+                            tint: tints[text("tint") ?? ""] ?? Ink.ink, letter: String(name.prefix(1)).uppercased(),
                             configDir: dir == defaultDir ? nil : dir,   // naming ~/.claude explicitly would point at a different keychain login
                             tokenFile: text("token_file").map { NSString(string: $0).expandingTildeInPath },
                             desktopProfile: text("desktop_profile").map { NSString(string: $0).expandingTildeInPath },
@@ -296,7 +296,7 @@ func modelColor(_ family: String) -> Color {
     case "opus": return .blue
     case "sonnet": return .teal
     case "haiku": return .green   // not orange or red: those mean "warning" and "out" in this panel
-    default: return .gray
+    default: return .mint         // never grey: the panel has no grey
     }
 }
 func modelName(_ family: String) -> String { family.prefix(1).uppercased() + family.dropFirst().lowercased() }
@@ -407,7 +407,7 @@ func whenText(_ d: Date, now: Date, approx: Bool = true, cal: Calendar = .curren
     }
 }
 
-/// A time short enough for a tag or a bar label: "tonight 9pm", "tomorrow 10am", "Mon 10:15am".
+/// A time short enough for the status slot or the line under a bar: "tonight 9pm", "tomorrow 10am", "Mon 10:15am".
 /// `approx` rounds to `approxStep`, like every projected time.
 func shortWhen(_ d: Date, now: Date, approx: Bool = true, cal: Calendar = .current) -> String {
     if d <= now { return "now" }
@@ -483,7 +483,7 @@ struct Assessment {
 /// - Tight: the week runs out within `earlyMargin` of the reset, or heads for `tightEnd`%+, or has
 ///   `tightLeft`% or less left.
 /// The status is the week's own (it colours the big percent). A Fable allowance running out, a busy
-/// 5-hour window or an old reading each colour only their own tag or label.
+/// 5-hour window or an old reading never colour the percent; they go on the line under the bar.
 func assess(_ r: Reading, fable: FableInfo?, fiveHour: Bool, now: Date = Date()) -> Assessment {
     let w = r.week(at: now), f = fiveHour ? r.fiveHour(at: now) : nil
     let reset = w?.resetsAt
@@ -511,51 +511,77 @@ func needsWarning(_ a: Assessment, now: Date = Date()) -> Bool {
     a.status == .runsOutEarly || a.fableStops.map { $0 > now && $0.timeIntervalSince(now) <= 6 * 3600 } ?? false
 }
 
-enum ChipTone: Equatable { case plain, warn, out, fable, fableSoon }   // fableSoon: Fable's colour, warning outline
+/// How a short piece of text is drawn. Weight carries emphasis; colour is kept for meaning: the
+/// warning colour for a week that runs out early (and a cold cache), red for used up.
+enum Tone: Equatable { case quiet, plain, strong, warn, out }
 
-/// A short label under an account's bar, with hover text that says it in full.
-struct Chip: Equatable {
+/// A short fact for the status slot, the line under a bar or a figure in the detail, with hover
+/// text that says it in full. `dot` names a model whose colour leads the fact as a small dot.
+struct Fact: Equatable {
     let text: String
-    let tone: ChipTone
+    let tone: Tone
     let help: String
+    var dot: String? = nil
 }
 
-/// The chips for one account, most important first: the week running out (and how early) or used
-/// up, Fable, the 5-hour limit (once half used), and the rate right now. A week that lasts gets no tag.
-func chips(_ a: Assessment, fable: FableInfo?, ratePerHour: Double?, now: Date = Date(),
-           cal: Calendar = .current) -> [Chip] {
-    var out: [Chip] = []
-    if a.status == .out {
-        let back = a.backAt.map { shortWhen($0, now: now, approx: false, cal: cal) } ?? "soon"
-        // The week's own reset is already at the end of its bar, so only a 5-hour limit names its time.
-        out.append(Chip(text: a.fiveOut ? "5-hour used up · back " + back : "week used up", tone: .out,
-                        help: (a.fiveOut ? "The 5-hour limit is used up" : "This week is used up")
-                            + (a.backAt.map { ". It refills \(whenText($0, now: now, approx: false, cal: cal))." } ?? ".")))
-    } else if let o = a.runOut {
-        let early = a.week?.resetsAt.map { earlyText(o, reset: $0) }
-        out.append(Chip(text: "runs out " + shortWhen(o, now: now, cal: cal) + (early.map { " · " + $0 } ?? ""), tone: .warn,
+/// The status slot at the right of an account's row: when the week runs out, if it does.
+/// - used up (red): "out till Sat 3pm", when it comes back;
+/// - runs out early (warning colour): "out Mon 9:45am";
+/// - tight: "out Sat 1pm" when it runs out within 6 hours of the reset, else "tight", in black;
+/// - lasts: a quiet "ok".
+func statusSlot(_ a: Assessment, now: Date = Date(), cal: Calendar = .current) -> Fact {
+    let resetHelp = a.week?.resetsAt.map { " It resets \(whenText($0, now: now, approx: false, cal: cal))." } ?? ""
+    switch a.status {
+    case .out:
+        let what = a.fiveOut ? "The 5-hour limit is used up" : "This week is used up"
+        return Fact(text: a.backAt.map { "out till " + shortWhen($0, now: now, approx: false, cal: cal) } ?? "used up", tone: .out,
+                    help: what + (a.backAt.map { ". It refills \(whenText($0, now: now, approx: false, cal: cal))." } ?? "."))
+    case .runsOutEarly, .tight:
+        if let o = a.runOut {
+            return Fact(text: "out " + shortWhen(o, now: now, cal: cal), tone: a.status == .runsOutEarly ? .warn : .strong,
                         help: "At this week's pace it runs out \(whenText(o, now: now, cal: cal))"
-                            + (a.week?.resetsAt.map { ", \(earlyText(o, reset: $0)): it resets \(whenText($0, now: now, approx: false, cal: cal))." } ?? ".")))
+                            + (a.week?.resetsAt.map { ", \(earlyText(o, reset: $0)): it resets \(whenText($0, now: now, approx: false, cal: cal))." } ?? "."))
+        }
+        let left = a.week.map { pctText($0.left) } ?? "–"
+        return Fact(text: "tight", tone: .strong,
+                    help: a.projected.map { "It lasts to the reset, but only just: about \(Int($0.rounded()))% used by then at this pace." }
+                        ?? "Only \(left) of the week is left." + resetHelp)
+    case .onTrack:
+        return Fact(text: "ok", tone: .quiet,
+                    help: "At this pace the week lasts to its reset" + (a.projected.map { ", ending at about \(Int($0.rounded()))%." } ?? ".") + resetHelp)
     }
+}
+
+/// The facts on the small line under an account's bar, most important first: Fable's allowance, the
+/// rate right now, the 5-hour limit (once half used), then `extra` (an old split or reading, a failed
+/// check), then the reset. The reset is named only when the line is there anyway, or the week runs
+/// out before it; a used-up account's slot already says when it is back. Empty: no second line.
+func rowFacts(_ a: Assessment, fable: FableInfo?, ratePerHour: Double?, showFive: Bool = true, showReset: Bool = true,
+              extra: [Fact] = [], now: Date = Date(), cal: Calendar = .current) -> [Fact] {
+    var out: [Fact] = []
     if let s = a.fableStops {
         let soon = s.timeIntervalSince(now) <= 6 * 3600
-        out.append(Chip(text: s <= now ? "Fable used up" : "Fable runs out " + shortWhen(s, now: now, cal: cal),
-                        tone: soon ? .fableSoon : .fable,
+        out.append(Fact(text: s <= now ? "Fable used up" : "Fable out " + shortWhen(s, now: now, cal: cal), tone: soon ? .strong : .plain,
                         help: (s <= now ? "Fable's own allowance inside the week is used up."
                                : "Fable's own allowance inside the week runs out \(whenText(s, now: now, cal: cal)).")
-                            + " Other models keep working until the week runs out."))
+                            + " Other models keep working until the week runs out.", dot: "fable"))
     } else if let u = fable?.usedPct {
-        out.append(Chip(text: "Fable \(Int(u.rounded()))%", tone: .fable,
-                        help: "Fable has its own allowance inside the week; \(Int(u.rounded()))% of it is used."))
+        out.append(Fact(text: "Fable \(Int(u.rounded()))%", tone: .plain,
+                        help: "Fable has its own allowance inside the week; \(Int(u.rounded()))% of it is used.", dot: "fable"))
     }
-    if a.status != .out, let f = a.five, f.used >= 50 {
-        out.append(Chip(text: "5-hour \(Int(f.used.rounded()))%", tone: f.used >= tightFive ? .warn : .plain,
+    if let r = ratePerHour, r > 0 {
+        out.append(Fact(text: "\(String(format: r < 10 ? "%.1f" : "%.0f", r))%/h", tone: .plain,
+                        help: "Over the last hour this account used about \(pctText(r)) of its week per hour."))
+    }
+    if showFive, a.status != .out, let f = a.five, f.used >= 50 {
+        out.append(Fact(text: "5h \(Int(f.used.rounded()))%", tone: f.used >= tightFive ? .strong : .plain,
                         help: "The 5-hour limit is \(Int(f.used.rounded()))% used"
                             + (f.resetsAt.map { "; it refills \(whenText($0, now: now, approx: false, cal: cal))." } ?? ".")))
     }
-    if let r = ratePerHour, r > 0 {
-        out.append(Chip(text: "now \(String(format: r < 10 ? "%.1f" : "%.0f", r))%/h", tone: .plain,
-                        help: "Over the last hour this account used about \(pctText(r)) of its week per hour."))
+    out += extra
+    if showReset, a.status != .out, let r = a.week?.resetsAt, !out.isEmpty || a.runOut != nil {
+        out.append(Fact(text: "resets " + shortWhen(r, now: now, approx: false, cal: cal), tone: .plain,
+                        help: "The week refills all at once \(whenText(r, now: now, approx: false, cal: cal))."))
     }
     return out
 }
@@ -608,17 +634,18 @@ func useRows(_ sessions: [SessionUse], limit: Int = 5, preferLastHour: Bool = tr
     return Array(rows.sorted { order(($0.points, $0.lastHour), ($1.points, $1.lastHour)) }.prefix(limit))
 }
 
-/// A countdown to when a conversation's cache goes cold: "cache 23m", in the warning colour under
-/// 15 minutes, then "cold · +0.4%" (what the next message costs once cold). Nil without the field.
-func cacheTag(expires: Date?, cold: Double?, now: Date = Date()) -> Chip? {
+/// A countdown to when a conversation's cache goes cold, as short as it can be: "44m" while warm,
+/// then "cold" in the warning colour (its hover says what the next message costs once cold). Nil
+/// without the field.
+func cacheTag(expires: Date?, cold: Double?, now: Date = Date()) -> Fact? {
     guard let expires else { return nil }
     let left = expires.timeIntervalSince(now)
     if left > 0 {
         let m = max(1, Int(left / 60))
-        return Chip(text: "cache \(m)m", tone: left < 15 * 60 ? .warn : .plain,
+        return Fact(text: "\(m)m", tone: .plain,
                     help: "This conversation's cache stays warm for about \(m) more minute\(m == 1 ? "" : "s").")
     }
-    return Chip(text: "cold" + (cold.map { " · +" + pctText($0) } ?? ""), tone: .plain,
+    return Fact(text: "cold", tone: .warn,
                 help: "This conversation's cache has gone cold" + (cold.map { "; its next message costs about \(pctText($0)) of the week." } ?? "."))
 }
 /// "This week" rows show the cache clock only for conversations used in the last 4 hours.
@@ -637,11 +664,17 @@ func collidingTitles(_ rows: [UseRow]) -> Set<String> {
     return Set(seen.filter { $0.value > 1 }.keys)
 }
 
-/// Width a session title gets on its own line: the row less the percent column (and the last-hour
-/// column when shown). The row's second line holds the bar, size and cache clock, so nothing else
-/// competes with the title.
-let detailRowWidth = Metrics.panelWidth - 2 * Metrics.pad - 16 - Metrics.icon - 10
-func titleRoom(valueWidth: CGFloat, lastColumn: Bool) -> CGFloat { detailRowWidth - valueWidth - 6 - (lastColumn ? 56 : 0) }
+/// A detail row: a model dot, the title, then figure columns (size, cache, percent), each as wide as
+/// its widest entry in the list. The layout and the self-check both measure with these.
+let useTitleFont = NSFont.systemFont(ofSize: 10)
+let useFigureFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .semibold)
+let useDot: CGFloat = 5
+let useGap: CGFloat = 4
+func textWidth(_ s: String, _ font: NSFont) -> CGFloat { ceil((s as NSString).size(withAttributes: [.font: font]).width) }
+/// Room for a session title in a detail column `width` wide whose figure columns are these widths (0: absent).
+func useTitleRoom(width: CGFloat, figureWidths: [CGFloat]) -> CGFloat {
+    width - useDot - useGap - figureWidths.filter { $0 > 0 }.map { $0 + useGap }.reduce(0, +)
+}
 
 /// Plain names for the by_source keys the companion tool writes; other keys are shown as written.
 let sourceNames: [(key: String, label: String)] = [("desktop", "you"), ("subagents", "helpers"), ("fleet", "background")]
@@ -920,7 +953,7 @@ final class Model: ObservableObject {
         })
     }
 
-    /// Checks the given accounts (one tiny Haiku turn each), each card updating as its turn ends.
+    /// Checks the given accounts (one tiny Haiku turn each), each row updating as its turn ends.
     /// A failed check keeps the last good reading on screen, with its age, and shows why it failed.
     func check(_ list: [Account], then done: (() -> Void)? = nil) {
         let list = list.filter { !checking.contains($0.id) }
@@ -1040,7 +1073,7 @@ func isShown(_ a: Account) -> Bool {
     return d.object(forKey: showKey(a)) as? Bool ?? d.object(forKey: "show.\(a.id)") as? Bool ?? true
 }
 
-/// The figure a card and the menu bar both lead with, as % left.
+/// The figure the menu bar leads with, as % left.
 func headline(_ r: Reading?) -> Limit? {
     let metric = UserDefaults.standard.string(forKey: "title.metric") ?? "now"
     return metric == "week" ? r?.week : metric == "five" ? r?.fiveHour : r?.binding
@@ -1079,88 +1112,73 @@ func menuBarTitle(_ model: Model) -> NSAttributedString {
 // MARK: - Panel
 
 /// The few colours the panel uses, each meaning one thing. Everything else is black on white (or
-/// white on black): hierarchy comes from size and weight, not grey.
+/// white on black): hierarchy comes from size and weight, never from grey. Model colours appear only
+/// inside bars and as small dots.
 enum Ink {
-    static let warn = Color.orange     // runs out early, tight, Fable stopping
+    static let warn = Color.orange     // the week runs out early (and a cold cache)
     static let out = Color.red         // used up
-    static func status(_ s: Status) -> Color { s == .out ? out : s == .onTrack ? .primary : warn }
-    static func chip(_ t: ChipTone) -> Color {
-        switch t {
-        case .plain: return .primary
-        case .warn: return warn
-        case .out: return out
-        case .fable, .fableSoon: return modelColor("fable")
-        }
-    }
+    /// Pure black in light mode, pure white in dark. Not `.primary`, which is a translucent near-black
+    /// (39, 39, 39 on white) and so a grey.
+    static let ink = Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .white : .black })
+    /// The big percent: the warning colour only when the week itself runs out early, red when used up.
+    static func status(_ s: Status) -> Color { s == .out ? out : s == .runsOutEarly ? warn : ink }
+    static func tone(_ t: Tone) -> Color { t == .warn ? warn : t == .out ? out : ink }
+    static func weight(_ t: Tone) -> Font.Weight { t == .quiet ? .regular : t == .plain ? .medium : .semibold }
 }
 
 /// Layout constants, so every row lines up on the same columns.
 enum Metrics {
-    static let panelWidth: CGFloat = 348
-    static let pad: CGFloat = 14
-    static let icon: CGFloat = 24
+    static let panelWidth: CGFloat = 500
+    static let pad: CGFloat = 12
+    static let icon: CGFloat = 20
+    static let pctWidth: CGFloat = 56
+    static let gap: CGFloat = 8          // between the bar, the percent and the status slot
+    static let columnGap: CGFloat = 14   // between the two detail columns
+    static let stack: CGFloat = 10       // between the panel's regions
+    static let slotFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+    /// The panel never grows past this share of the screen's height; the detail scrolls inside instead.
+    static let maxShare: CGFloat = 0.8
+    static var inner: CGFloat { panelWidth - 2 * pad }
+    static var column: CGFloat { (inner - columnGap) / 2 }
 }
 
-/// The weekly bar, read left to right: used so far (solid, split by model when the breakdown file
-/// says), where the week ends at this pace (pale, to the reset; orange and capped with a mark if
-/// that is past 100%), a "today" mark, and the reset at the right-hand end.
+/// The weekly bar, read left to right: used so far (solid, coloured by model when the breakdown file
+/// says, else black), where the week ends at this pace (an outline, to the reset), a "today" tick,
+/// and the reset at the right-hand end.
 struct WeekBar: View {
     let limit: Limit
     let parts: [(family: String, points: Double)]?
     let status: Status
     let now: Date
-    var showReset = true
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         let used = min(1, limit.used / 100)
         // A used-up week has nothing left to project.
         let proj = status == .out ? nil : projectedEnd(limit, at: now).map { $0 / 100 }
-        let over = (proj ?? 0) > 1.0005
         let tick = limit.through(at: now)
-        let paceColor = over ? Ink.warn : Color.primary
-        VStack(spacing: 2) {
-            GeometryReader { g in
-                let w = g.size.width
-                ZStack(alignment: .leading) {
-                    Rectangle().fill(Color.primary).frame(width: w, height: 0.75)   // the week
-                    Rectangle().fill(over ? Ink.warn : Color.primary).frame(width: 1.5, height: 10)
-                        .offset(x: w - 1.5)                                                 // reset edge
-                    if let proj, proj > used {
-                        Rectangle().strokeBorder(paceColor, lineWidth: 1)
-                            .background(Rectangle().fill(scheme == .dark ? Color.black : Color.white))
-                            .frame(width: max(2, w * (min(1, proj) - used)), height: 8)
-                            .offset(x: w * used)
-                    }
-                    usedFill(width: w * used)
-                    if let tick {
-                        Rectangle().fill(Color.primary).frame(width: 2, height: 14)
-                            .offset(x: min(w - 2, max(0, w * tick - 1)))
-                    }
+        let paper = scheme == .dark ? Color.black : Color.white
+        GeometryReader { g in
+            let w = g.size.width
+            ZStack(alignment: .leading) {
+                Rectangle().fill(Ink.ink).frame(width: w, height: 0.75)                       // the week
+                Rectangle().fill(Ink.ink).frame(width: 1.5, height: 10).offset(x: w - 1.5)   // reset edge
+                if let proj, proj > used {
+                    Rectangle().strokeBorder(Ink.ink, lineWidth: 1).background(Rectangle().fill(paper))
+                        .frame(width: max(2, w * (min(1, proj) - used)), height: 8)
+                        .offset(x: w * used)
                 }
-                .frame(height: 14)
+                usedFill(width: w * used)
+                if let tick {
+                    // A paper-coloured edge either side keeps the tick visible over a black fill.
+                    let x = min(w - 2, max(0, w * tick - 1))
+                    Rectangle().fill(paper).frame(width: 4, height: 14).offset(x: x - 1)
+                    Rectangle().fill(Ink.ink).frame(width: 2, height: 14).offset(x: x)
+                }
             }
             .frame(height: 14)
-            GeometryReader { g in
-                let w = g.size.width
-                let resetLabel = limit.resetsAt.flatMap { r in showReset ? r : nil }.map { "resets " + shortWhen($0, now: now, approx: false) } ?? ""
-                // "today" is centred under its mark, clamped between the left edge and the reset label.
-                let todayW = labelWidth("today"), resetW = resetLabel.isEmpty ? 0 : labelWidth(resetLabel) + 6
-                ZStack(alignment: .topLeading) {
-                    if let tick, w - resetW >= todayW {
-                        Text("today").font(.system(size: 9, weight: .medium)).fixedSize()
-                            .offset(x: min(w - resetW - todayW / 2, max(todayW / 2, w * tick)) - todayW / 2)
-                    }
-                    Text(resetLabel).font(.system(size: 9, weight: .medium)).fixedSize()
-                        .frame(width: w, alignment: .trailing).foregroundStyle(over ? Ink.warn : .primary)
-                }
-            }
-            .frame(height: 11)
         }
+        .frame(height: 14)
         .help(helpText(proj: proj))
-    }
-
-    func labelWidth(_ s: String) -> CGFloat {
-        ceil((s as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 9, weight: .medium)]).width)
     }
 
     @ViewBuilder func usedFill(width: CGFloat) -> some View {
@@ -1172,72 +1190,52 @@ struct WeekBar: View {
             }
             .frame(width: width, height: 8)
         } else {
-            // No model split: plain black (white in dark), whatever the status; the number carries the colour.
-            Rectangle().fill(status == .out ? Ink.out : Color.primary).frame(width: width, height: 8)
+            // No model split: solid black (white in dark), never grey; red only when used up.
+            Rectangle().fill(status == .out ? Ink.out : Ink.ink).frame(width: width, height: 8)
         }
     }
 
     func helpText(proj: Double?) -> String {
         var lines = ["Solid: \(Int(limit.used.rounded()))% of this week used so far."]
         if let proj { lines.append("Outlined: where the week ends at this pace, about \(Int((proj * 100).rounded()))%" + (proj > 1 ? ", so it runs out before the reset." : ".")) }
-        if limit.through(at: now) != nil { lines.append("The upright mark is today: solid past it means faster than an even pace.") }
+        if limit.through(at: now) != nil { lines.append("The upright tick is today: solid past it means faster than an even pace.") }
         if let r = limit.resetsAt { lines.append("The right-hand end is the reset, \(whenText(r, now: now, approx: false)).") }
         lines.append(parts != nil ? "Colours split what's used by model (estimated from logs)." : "No model split for this account.")
         return lines.joined(separator: "\n")
     }
 }
 
-/// Lays its children out left to right and starts a new line when the next one doesn't fit.
-struct FlowLayout: Layout {
-    var spacing: CGFloat = 4
-    var maxWidth: CGFloat
-    /// Always measured and laid out at the row's real width, so sizing probes at other widths (zero,
-    /// a sliver, unlimited) can't report a different height from the one drawn.
-    func width(_ proposed: CGFloat?) -> CGFloat { maxWidth }
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let rows = arrange(width: width(proposal.width), subviews)
-        return CGSize(width: rows.map(\.width).max() ?? 0, height: rows.map(\.height).reduce(0, +) + spacing * CGFloat(max(0, rows.count - 1)))
-    }
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var y = bounds.minY
-        for row in arrange(width: width(bounds.width), subviews) {
-            var x = bounds.minX
-            for i in row.items {
-                let size = subviews[i].sizeThatFits(.unspecified)
-                subviews[i].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-                x += size.width + spacing
-            }
-            y += row.height + spacing
-        }
-    }
-    private func arrange(width: CGFloat, _ subviews: Subviews) -> [(items: [Int], width: CGFloat, height: CGFloat)] {
-        var rows: [(items: [Int], width: CGFloat, height: CGFloat)] = []
-        for (i, v) in subviews.enumerated() {
-            let size = v.sizeThatFits(.unspecified)
-            if let last = rows.last, last.width + spacing + size.width <= width {
-                rows[rows.count - 1] = (last.items + [i], last.width + spacing + size.width, max(last.height, size.height))
+/// An account's app icon, or its SF Symbol when it has no app.
+struct AccountIcon: View {
+    let account: Account
+    var size: CGFloat = Metrics.icon
+    var body: some View {
+        Group {
+            if let icon = appIcon(account) {
+                Image(nsImage: icon).resizable().interpolation(.high)
             } else {
-                rows.append(([i], size.width, size.height))
+                Image(systemName: account.symbol).font(.system(size: size * 0.75)).foregroundStyle(account.tint)
             }
         }
-        return rows
+        .frame(width: size, height: size)
     }
 }
 
-struct ChipView: View {
-    let chip: Chip
+/// One small line of facts separated by middle dots; a fact with a model leads with that model's dot.
+struct FactLine: View {
+    let facts: [Fact]
     var body: some View {
-        let c = Ink.chip(chip.tone)
-        Text(chip.text)
-            .font(.system(size: 10, weight: .semibold))
-            .monospacedDigit()
-            .lineLimit(1)
-            .fixedSize()
-            .foregroundStyle(c)
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .strokeBorder(chip.tone == .fableSoon ? Ink.warn : c, lineWidth: chip.tone == .fableSoon ? 1.5 : 1))
-            .help(chip.help)
+        facts.enumerated().reduce(Text("")) { line, item in
+            var t = line
+            if item.offset > 0 { t = t + Text(" · ") }
+            if let d = item.element.dot { t = t + Text("● ").foregroundStyle(modelColor(d)) }
+            return t + Text(item.element.text).fontWeight(Ink.weight(item.element.tone)).foregroundStyle(Ink.tone(item.element.tone))
+        }
+        .font(.system(size: 9.5))
+        .monospacedDigit()
+        .lineLimit(1)
+        .truncationMode(.tail)
+        .help(facts.map(\.help).joined(separator: "\n"))
     }
 }
 
@@ -1255,9 +1253,9 @@ struct HistoryLine: View {
             }
             ZStack {
                 Path { p in p.move(to: CGPoint(x: 0, y: 0.5)); p.addLine(to: CGPoint(x: w, y: 0.5)) }
-                    .stroke(Color.primary.opacity(0.25), style: StrokeStyle(lineWidth: 1, dash: [2, 2]))   // 100%
+                    .stroke(Ink.ink, style: StrokeStyle(lineWidth: 0.5, dash: [2, 3]))   // 100%
                 Path { p in p.move(to: CGPoint(x: 0, y: h - 0.5)); p.addLine(to: CGPoint(x: w, y: h - 0.5)) }
-                    .stroke(Color.primary.opacity(0.25), lineWidth: 1)
+                    .stroke(Ink.ink, lineWidth: 0.5)
                 Path { p in
                     for (i, q) in points.enumerated() {
                         let c = pt(q.t, q.used)
@@ -1265,329 +1263,343 @@ struct HistoryLine: View {
                     }
                     p.addLine(to: pt(now.timeIntervalSince1970, limit.used))
                 }
-                .stroke(Color.primary, lineWidth: 1.5)
+                .stroke(Ink.ink, lineWidth: 1.5)
                 if let proj = projectedEnd(limit, at: now) {
                     Path { p in
                         p.move(to: pt(now.timeIntervalSince1970, limit.used))
                         p.addLine(to: pt(reset, proj))
                     }
-                    .stroke(proj > 100 ? Ink.warn : Color.primary, style: StrokeStyle(lineWidth: 1.5, dash: [3, 2]))
+                    .stroke(Ink.ink, style: StrokeStyle(lineWidth: 1.5, dash: [3, 2]))
                 }
             }
         }
-        .frame(height: 26)
+        .frame(height: 22)
         .help("This week's readings from this app (solid) and where the week ends at this pace (dashed). The top line is 100%.")
     }
 }
 
-/// "What's using it" for one account: the sessions, background runs grouped, the split by source,
-/// and the week's own history line when there is enough of it.
-struct UsageDetails: View {
-    let account: Account
-    let entry: Breakdown
-    let history: [HistoryPoint]?
-    let week: Limit?
+/// One list in the detail: "Now" (each session's share of the week in the last hour) or "This week"
+/// (since the reset). Single-line rows: a model dot, the title, then figure columns.
+struct UseList: View {
+    let lastHour: Bool
+    let rows: [UseRow]
+    let width: CGFloat
     let now: Date
-    let forceRuns: Bool?
-    @AppStorage private var runsOpen: Bool
 
-    init(account: Account, entry: Breakdown, history: [HistoryPoint]?, week: Limit?, now: Date, forceRuns: Bool?) {
-        self.account = account; self.entry = entry; self.history = history; self.week = week; self.now = now
-        self.forceRuns = forceRuns
-        _runsOpen = AppStorage(wrappedValue: false, "breakdown.runs.\(account.name)")
+    struct Cells { let size: String?; let cache: Fact?; let pct: String }
+
+    func cells(_ row: UseRow) -> Cells {
+        let recent = lastHour || (row.lastCallAt.map { now.timeIntervalSince($0) <= cacheRecent } ?? false)
+        return Cells(size: row.contextTokens.flatMap { $0 > bigContext ? tokenText($0) : nil },
+                     cache: row.isGroup || !recent ? nil : cacheTag(expires: row.cacheExpiresAt, cold: row.coldRestartPct, now: now),
+                     pct: pctText(lastHour ? row.lastHour ?? 0 : row.points))
     }
 
     var body: some View {
-        let live = entry.activeNow.flatMap { $0.isEmpty ? nil : $0 }
-        let rows = useRows(entry.topSessions, preferLastHour: live == nil)
-        let anyLast = live == nil && rows.contains { $0.lastHour != nil }
-        let weekDupes = collidingTitles(rows)
-        let top = max(rows.map(\.points).max() ?? 1, 0.001)
+        let all = rows.map(cells)
+        let widest = { (texts: [String]) in texts.map { textWidth($0, useFigureFont) }.max() ?? 0 }
+        let sizeW = widest(all.compactMap(\.size)), cacheW = widest(all.compactMap { $0.cache?.text }), pctW = widest(all.map(\.pct))
+        let dupes = collidingTitles(rows)
         VStack(alignment: .leading, spacing: 4) {
-            if let live {
-                let nowRows = useRows(live)
-                let nowDupes = collidingTitles(nowRows)
-                let nowTop = max(nowRows.compactMap(\.lastHour).max() ?? 1, 0.001)
-                header("Now", right: "an hour",
-                       help: "Sessions with a call in the last hour, by how much of the week each used in that hour. Estimated from logs.")
-                ForEach(Array(nowRows.enumerated()), id: \.offset) { _, row in
-                    line(row, title: row.isGroup ? groupTitle(row) : row.title, chevron: nil, value: row.lastHour ?? 0,
-                         suffix: "/h", top: nowTop, anyLast: false, cache: row.isGroup ? nil : cacheTag(expires: row.cacheExpiresAt, cold: row.coldRestartPct, now: now),
-                         showModel: nowDupes.contains(row.title))
-                }
-                header("This week", right: "of the week", help: weekHelp).padding(.top, 3)
-            } else {
-                header("What's using it", right: "of the week", help: weekHelp, last: anyLast)
-            }
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                if row.isGroup {
-                    Button { runsOpen.toggle() } label: {
-                        line(row, title: groupTitle(row), chevron: (forceRuns ?? runsOpen) ? "chevron.up" : "chevron.down",
-                             value: row.points, top: top, anyLast: anyLast)
-                            .contentShape(Rectangle())
+            (Text(lastHour ? "Now" : "This week").font(.system(size: 11, weight: .bold))
+             + Text(lastHour ? "  % of the week in the last hour" : "  % of the week since the reset").font(.system(size: 9.5, weight: .medium)))
+                .help(lastHour ? "Sessions with a call in the last hour, by how much of the week each used in that hour. Estimated from logs."
+                               : "Each figure is roughly how much of this account's weekly limit the session used since the reset, estimated from Claude Code's logs.")
+            ForEach(Array(rows.enumerated()), id: \.offset) { i, row in
+                let c = all[i]
+                let title = row.isGroup ? "Background · \(row.runs.count) run\(row.runs.count == 1 ? "" : "s")"
+                    : dupes.contains(row.title) && !row.model.isEmpty ? "\(row.title) · \(modelName(row.model))" : row.title
+                HStack(spacing: useGap) {
+                    Circle().fill(row.model.isEmpty ? Ink.ink : modelColor(row.model)).frame(width: useDot, height: useDot)
+                    Text(title).font(Font(useTitleFont)).lineLimit(1).truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if sizeW > 0 {
+                        Text(c.size ?? "").frame(width: sizeW, alignment: .trailing)
+                            .help(c.size.map { "This conversation is \($0) tokens long, and every step re-reads it, which is why it costs so much." } ?? "")
                     }
-                    .buttonStyle(.plain)
-                    .help("Scheduled and headless runs, grouped. Click to see each one.")
-                    if forceRuns ?? runsOpen {
-                        ForEach(Array(row.runs.prefix(5).enumerated()), id: \.offset) { _, run in
-                            line(UseRow(title: backgroundTitle(run), points: run.points, model: run.model, lastHour: run.lastHour,
-                                        contextTokens: run.contextTokens),
-                                 title: backgroundTitle(run), chevron: nil, value: run.points, top: top, anyLast: anyLast,
-                                 indent: 12, weight: .regular)
-                        }
-                        if row.runs.count > 5 {
-                            Text("\(row.runs.count - 5) more").font(.system(size: 10.5)).padding(.leading, 12)
-                                .help(row.runs.dropFirst(5).map { "\(backgroundTitle($0)) \(pctText($0.points))" }.joined(separator: "\n"))
-                        }
+                    if cacheW > 0 {
+                        Text(c.cache?.text ?? "").foregroundStyle(Ink.tone(c.cache?.tone ?? .plain)).frame(width: cacheW, alignment: .trailing)
+                            .help(c.cache?.help ?? "")
                     }
-                } else {
-                    let recent = row.lastCallAt.map { now.timeIntervalSince($0) <= cacheRecent } ?? false
-                    line(row, title: row.title, chevron: nil, value: row.points, top: top, anyLast: anyLast,
-                         cache: recent ? cacheTag(expires: row.cacheExpiresAt, cold: row.coldRestartPct, now: now) : nil,
-                         showModel: weekDupes.contains(row.title))
+                    Text(c.pct).frame(width: pctW, alignment: .trailing)
                 }
+                .font(Font(useFigureFont))
+                .help(rowHelp(row, title: title))
             }
-            if rows.isEmpty { Text("No sessions in the logs this week").font(.system(size: 10.5)) }
-            if !entry.byThread.isEmpty {
-                let threads = threadRows(entry.byThread)
-                let topThread = max(threads.map(\.points).max() ?? 1, 0.001)
-                header("By thread", right: "of the week", help: "The week by thread since the reset, largest first.").padding(.top, 3)
-                ForEach(Array(threads.enumerated()), id: \.offset) { _, t in
-                    line(UseRow(title: t.name, points: t.points, model: "", lastHour: nil), title: t.name, chevron: nil,
-                         value: t.points, top: topThread, anyLast: false, barColor: .primary, twoLines: false)
-                }
-            }
-            if !entry.bySource.isEmpty {
-                Text(sourceLine(entry.bySource, meter: week?.used)).font(.system(size: 10, weight: .medium)).lineLimit(1)
-                    .padding(.top, 2)
-                    .help("You: sessions you ran yourself. Helpers: agents those sessions started. Background: scheduled and headless runs. Shares of the week, scaled to add up to the meter.")
-            }
-            if let history, let week {
-                HStack(spacing: 8) {
-                    Text("Week so far").font(.system(size: 9, weight: .medium)).fixedSize()
-                    HistoryLine(points: history, limit: week, now: now)
-                }
-                .padding(.top, 2)
+            if rows.isEmpty {
+                Text(lastHour ? "Nothing in the last hour" : "No sessions in the logs this week").font(.system(size: 10.5))
             }
         }
-    }
-
-    let weekHelp = "Each figure is roughly how much of this account's weekly limit it used since the reset, estimated from Claude Code's logs."
-
-    func groupTitle(_ row: UseRow) -> String { "Background work · \(row.runs.count) run\(row.runs.count == 1 ? "" : "s")" }
-
-    func header(_ title: String, right: String, help: String, last: Bool = false) -> some View {
-        HStack(spacing: 6) {
-            Text(title).font(.system(size: 10.5, weight: .bold))
-            Spacer()
-            Text(right).font(.system(size: 9, weight: .medium)).frame(width: 82, alignment: .trailing)
-            if last { Text("last hour").font(.system(size: 9, weight: .medium)).frame(width: 50, alignment: .trailing) }
-        }
-        .help(help)
-    }
-
-    func line(_ row: UseRow, title: String, chevron: String?, value: Double, suffix: String = "", top: Double, anyLast: Bool,
-              indent: CGFloat = 0, weight: Font.Weight = .medium, barColor: Color? = nil, cache: Chip? = nil,
-              twoLines: Bool = true, showModel: Bool = false) -> some View {
-        let valueWidth: CGFloat = suffix.isEmpty ? 36 : 48
-        let bar = ZStack(alignment: .leading) {
-            Rectangle().fill(Color.primary).frame(width: 40, height: 0.75)   // hairline track
-            Rectangle().fill(barColor ?? modelColor(row.model)).frame(width: max(2, 40 * min(1, value / top)), height: 4)
-        }
-        let valueText = Text(pctText(value) + suffix).font(.system(size: 10.5, weight: .semibold)).monospacedDigit()
-            .frame(width: valueWidth, alignment: .trailing)
-        return VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    Text(title).font(.system(size: 10.5, weight: weight)).lineLimit(1).truncationMode(.tail)
-                    if showModel, !row.model.isEmpty {
-                        Text(modelName(row.model)).font(.system(size: 9, weight: .medium)).foregroundStyle(modelColor(row.model)).fixedSize()
-                    }
-                    if let chevron { Image(systemName: chevron).font(.system(size: 8, weight: .bold)) }
-                }
-                .padding(.leading, indent)
-                Spacer(minLength: 6)
-                if !twoLines { bar }
-                valueText
-                if anyLast {
-                    HStack(spacing: 3) {
-                        if let l = row.lastHour, l > 0 {
-                            Circle().fill(Color.primary).frame(width: 5, height: 5)
-                            Text(pctText(l)).font(.system(size: 10.5, weight: .semibold)).monospacedDigit()
-                        }
-                    }
-                    .frame(width: 50, alignment: .trailing)
-                }
-            }
-            if twoLines {
-                // The second, smaller line: the share as a bar, then the conversation's size and its cache clock.
-                HStack(spacing: 6) {
-                    bar
-                    if let c = row.contextTokens, c > bigContext {
-                        Text(tokenText(c)).font(.system(size: 9, weight: .bold)).monospacedDigit().fixedSize()
-                            .help("This conversation is \(tokenText(c)) tokens long, and every step re-reads it, which is why it costs so much.")
-                    }
-                    if let cache {
-                        Text(cache.text).font(.system(size: 9, weight: .bold)).monospacedDigit().fixedSize()
-                            .foregroundStyle(Ink.chip(cache.tone))
-                            .padding(.horizontal, 3).padding(.vertical, 0.5)
-                            .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(Ink.chip(cache.tone), lineWidth: 1))
-                            .help(cache.help)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.leading, indent)
-                .padding(.bottom, 2)
-            }
-        }
-        .help(rowHelp(row, title: title))
+        .frame(width: width, alignment: .leading)
     }
 
     func rowHelp(_ row: UseRow, title: String) -> String {
-        var s = "\(title): about \(pctText(row.points)) of the week"
+        if row.isGroup {
+            return "Scheduled and headless runs, grouped:\n" + row.runs.map { "\(backgroundTitle($0)) \(pctText($0.points))" }.joined(separator: "\n")
+        }
+        var s = "\(row.title): about \(pctText(row.points)) of the week"
         if !row.model.isEmpty { s += ", mostly on \(modelName(row.model))" }
-        if let l = row.lastHour, l > 0 { s += ". Active now: \(pctText(l)) in the last hour" }
+        if let l = row.lastHour, l > 0 { s += ". \(pctText(l)) in the last hour" }
         return s + ". Estimated from logs."
     }
 }
 
-/// One account: name and big percent, the week bar, a few chips, and (with a breakdown file) a
-/// "What's using it" that opens below.
-struct AccountRow: View {
-    let account: Account
-    @ObservedObject var model: Model
-    let showFiveHour: Bool
-    var forceOpen: Bool? = nil
-    var forceRuns: Bool? = nil
-    let now: Date
-    let onOpen: () -> Void
-    @State private var hover = false
-    @AppStorage private var open: Bool
-
-    init(account: Account, model: Model, showFiveHour: Bool, forceOpen: Bool?, forceRuns: Bool? = nil, now: Date,
-         onOpen: @escaping () -> Void) {
-        self.account = account; self.model = model; self.showFiveHour = showFiveHour; self.forceOpen = forceOpen
-        self.forceRuns = forceRuns
-        self.now = now; self.onOpen = onOpen
-        _open = AppStorage(wrappedValue: false, "breakdown.open.\(account.name)")
-    }
-
+/// The week by thread as one thin stacked bar, largest first, the three largest labelled directly;
+/// shares scaled to the meter, like the source line.
+struct ThreadBar: View {
+    let threads: [(name: String, points: Double)]
+    let meter: Double?
     var body: some View {
-        let reading = model.readings[account.id]
-        let problem = model.problems[account.id]
-        let running = model.running[account.id] != nil
-        let checking = model.checking.contains(account.id)
-        let split = model.breakdown(for: account)
-        let fresh = split.flatMap { $0.stale ? nil : $0.entry }
-        let a = model.assessment(for: account, now: now)
-        HStack(alignment: .top, spacing: 10) {
-            Group {
-                if let icon = appIcon(account) {
-                    Image(nsImage: icon).resizable().interpolation(.high)
-                } else {
-                    Image(systemName: account.symbol).font(.system(size: 16)).foregroundStyle(account.tint)
-                }
-            }
-            .frame(width: Metrics.icon, height: Metrics.icon)
-            .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text(account.name).font(.system(size: 13, weight: .bold)).lineLimit(1)
-                    if running { Circle().fill(Color.primary).frame(width: 5, height: 5).help("Its desktop app is open") }
-                    if checking { ProgressView().controlSize(.mini) }
-                    if let r = reading, r.ageMinutes >= 20 {
-                        Text(ageText(r.ageMinutes).replacingOccurrences(of: " ago", with: " old"))
-                            .font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Ink.warn)
-                            .help("This reading is \(ageText(r.ageMinutes).replacingOccurrences(of: " ago", with: " old")), so it may be out of date. ↻ at the top checks now.")
-                    }
-                    Spacer(minLength: 6)
-                    if let w = a?.week {
-                        Text(percent(shown(w.left)))
-                            .font(.system(size: 20, weight: .bold)).monospacedDigit()
-                            .foregroundStyle(Ink.status(a?.status ?? .onTrack))
-                            .help("\(a?.status.word ?? ""): \(percent(shown(w.left))) of the week \(modeWord()).")
-                    }
-                }
-                if let a, let w = a.week {
-                    WeekBar(limit: w, parts: fresh.map(\.byModel), status: a.status, now: now,
-                            showReset: UserDefaults.standard.object(forKey: "panel.resets") as? Bool ?? true)
-                    let list = chips(a, fable: fresh.map(fableInfo), ratePerHour: fresh?.ratePerHour, now: now)
-                        .filter { showFiveHour || !$0.text.hasPrefix("5-hour") || $0.tone == .out }
-                    if !list.isEmpty || split != nil {
-                        HStack(alignment: .top, spacing: 4) {
-                            // Tags in reading order, wrapping onto a new line when the next one doesn't fit.
-                            // The row's width less the icon column, its padding and the chevron.
-                            FlowLayout(spacing: 4, maxWidth: Metrics.panelWidth - 2 * Metrics.pad - 16 - Metrics.icon - 10 - 22) {
-                                ForEach(Array(list.enumerated()), id: \.offset) { _, c in ChipView(chip: c) }
-                                if let split, split.stale { staleNote }
-                            }
-                            Spacer(minLength: 0)
-                            if let split, !split.stale {
-                                Button { open.toggle() } label: {
-                                    Image(systemName: (forceOpen ?? open) ? "chevron.up" : "chevron.down")
-                                        .font(.system(size: 10, weight: .bold)).frame(width: 18, height: 16).contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help((forceOpen ?? open) ? "Hide what's using it" : "Show what's using it")
-                            }
+        let rows = threadRows(threads)
+        let total = max(rows.map(\.points).reduce(0, +), 0.001)
+        let shares = scaledShares(rows.map(\.points), to: meter ?? total)
+        HStack(alignment: .top, spacing: 8) {
+            Text("By thread").font(.system(size: 11, weight: .bold)).fixedSize()
+            GeometryReader { g in
+                let w = g.size.width
+                let starts = rows.indices.map { i in w * rows[..<i].map(\.points).reduce(0, +) / total }
+                let labelled = Array(rows.indices.filter { rows[$0].name != "other" }.prefix(3))
+                ZStack(alignment: .topLeading) {
+                    ForEach(rows.indices, id: \.self) { i in
+                        let segW = max(1, w * rows[i].points / total - 2)
+                        Group {
+                            if rows[i].name == "other" { Rectangle().strokeBorder(Ink.ink, lineWidth: 1) }
+                            else { Rectangle().fill(Ink.ink) }
                         }
+                        .frame(width: segW, height: 6)
+                        .offset(x: starts[i], y: 4)
+                        .help("\(rows[i].name): about \(shares[i])% of the week")
                     }
-                } else if reading != nil {
-                    Text("No weekly figure in this reading").font(.system(size: 10.5))
-                }
-                if let split {
-                    if split.stale {
-                    } else if forceOpen ?? open {
-                        UsageDetails(account: account, entry: split.entry,
-                                     history: a?.week?.resetsAt.flatMap { r in model.history?.byName[account.name].flatMap { weekHistory($0, reset: r) } },
-                                     week: a?.week, now: now, forceRuns: forceRuns)
-                            .padding(.top, 2)
+                    ForEach(Array(labelled.enumerated()), id: \.offset) { k, i in
+                        let end = k + 1 < labelled.count ? starts[labelled[k + 1]] : w
+                        Text("\(rows[i].name) \(shares[i])%").font(.system(size: 9.5, weight: .medium)).monospacedDigit()
+                            .lineLimit(1).truncationMode(.tail)
+                            .frame(width: max(0, end - starts[i] - 4), alignment: .leading)
+                            .offset(x: starts[i], y: 12)
                     }
-                }
-                if let problem {
-                    Label(problem, systemImage: "exclamationmark.triangle")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(Ink.warn)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .frame(height: 25)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .stroke(Color.primary.opacity(hover && account.hasDesktopApp ? 0.5 : 0), lineWidth: 1))
-        .contentShape(Rectangle())
-        .onHover { hover = $0 }
-        .onTapGesture { if account.hasDesktopApp { onOpen() } }
-        .help(helpText(reading, running: running))
+        .help("The week by thread since the reset, largest first" + (rows.contains { $0.name == "other" } ? "; the outlined end is every other thread." : "."))
     }
+}
 
-    /// In place of the model split when the breakdown file is too old to show as current.
-    var staleNote: some View {
-        Text("split \(ageText(model.breakdown?.ageMinutes ?? 0).replacingOccurrences(of: " ago", with: " old"))")
-            .font(.system(size: 10, weight: .semibold)).fixedSize()
-            .help("The breakdown file hasn't been updated in over 45 minutes, so its model split and what's using it aren't shown.")
-    }
-
-    func helpText(_ r: Reading?, running: Bool) -> String {
-        var parts: [String] = []
-        let sub = model.subtitle(account)
-        if !sub.isEmpty { parts.append(sub) }
-        if account.hasDesktopApp { parts.append(running ? "Click to switch to its Claude app" : "Click to open its Claude app") }
-        if let r { parts.append("\(sourceText(r)), \(ageText(r.ageMinutes))") }
-        return parts.joined(separator: "\n")
-    }
-
-    func sourceText(_ r: Reading) -> String {
-        switch r.source {
-        case .check: return "Read by this app's own Claude Code check"
-        case .file(let path): return "Read from \(path.replacingOccurrences(of: home, with: "~"))"
+/// What's using an account's week, from the breakdown file: "Now" and "This week" side by side
+/// (or "This week" alone when the file has no last-hour figures), then threads and sources.
+struct UsageColumns: View {
+    let entry: Breakdown
+    let week: Limit?
+    let now: Date
+    var body: some View {
+        let hasNow = entry.activeNow != nil || entry.topSessions.contains { $0.lastHour != nil }
+        let live = entry.activeNow ?? entry.topSessions.filter { ($0.lastHour ?? 0) > 0 }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: Metrics.columnGap) {
+                if hasNow { UseList(lastHour: true, rows: useRows(live), width: Metrics.column, now: now) }
+                UseList(lastHour: false, rows: useRows(entry.topSessions, preferLastHour: false),
+                        width: hasNow ? Metrics.column : Metrics.inner, now: now)
+            }
+            if !entry.byThread.isEmpty { ThreadBar(threads: entry.byThread, meter: week?.used) }
+            if !entry.bySource.isEmpty {
+                Text(sourceLine(entry.bySource, meter: week?.used)).font(.system(size: 10, weight: .medium)).lineLimit(1)
+                    .help("You: sessions you ran yourself. Helpers: agents those sessions started. Background: scheduled and headless runs. Shares of the week, scaled to add up to the meter.")
+            }
         }
     }
 }
 
-/// Accounts with no reading, folded into one line that opens to say why each has none.
+/// A plain outlined button: black on white, filled while pressed.
+struct OutlineButton: ButtonStyle {
+    @Environment(\.colorScheme) private var scheme
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 10.5, weight: .semibold))
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .foregroundStyle(configuration.isPressed ? (scheme == .dark ? Color.black : Color.white) : Ink.ink)
+            .background(RoundedRectangle(cornerRadius: 5).fill(configuration.isPressed ? Ink.ink : Color.clear))
+            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.ink, lineWidth: 1))
+            .contentShape(Rectangle())
+    }
+}
+
+/// The selected account, below the table: who it is, its week in words, why a check failed, and
+/// (with a breakdown file) what is using it.
+struct AccountDetail: View {
+    let account: Account
+    @ObservedObject var model: Model
+    let now: Date
+    let onOpen: () -> Void
+
+    var body: some View {
+        let reading = model.readings[account.id]
+        let a = model.assessment(for: account, now: now)
+        let split = model.breakdown(for: account)
+        let running = model.running[account.id] != nil
+        let sub = model.subtitle(account)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 7) {
+                AccountIcon(account: account, size: 16)
+                (Text(account.name).font(.system(size: 12.5, weight: .bold))
+                 + Text(sub.isEmpty ? "" : "   " + sub).font(.system(size: 10.5, weight: .medium))
+                 + Text(running ? "   app open" : "").font(.system(size: 10.5)))
+                    .lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 8)
+                if account.hasDesktopApp {
+                    Button(running ? "Switch to its app" : "Open its app", action: onOpen).buttonStyle(OutlineButton())
+                        .help(running ? "Bring this account's Claude app forward" : "Start this account's Claude app")
+                }
+            }
+            if let line = summary(reading, a) {
+                Text(line).font(.system(size: 10.5)).fixedSize(horizontal: false, vertical: true)
+            }
+            if let p = model.problems[account.id] {
+                Text("⚠︎ " + p).font(.system(size: 10.5, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
+            }
+            if let week = a?.week, let r = week.resetsAt,
+               let points = model.history?.byName[account.name].flatMap({ weekHistory($0, reset: r) }) {
+                HStack(spacing: 8) {
+                    Text("Week so far").font(.system(size: 9.5, weight: .medium)).fixedSize()
+                    HistoryLine(points: points, limit: week, now: now)
+                }
+            }
+            if let split {
+                if split.stale {
+                    Text("The split is \(ageText(model.breakdown?.ageMinutes ?? 0).replacingOccurrences(of: " ago", with: " old")), so what is using this account isn't shown.")
+                        .font(.system(size: 10.5)).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    UsageColumns(entry: split.entry, week: a?.week, now: now).padding(.top, 2)
+                }
+            }
+        }
+        .frame(width: Metrics.inner, alignment: .leading)
+    }
+
+    /// The week in one sentence of facts: used, where it ends at this pace, the reset, the 5-hour limit, the reading's age.
+    func summary(_ r: Reading?, _ a: Assessment?) -> String? {
+        guard let r else { return nil }
+        var parts: [String] = []
+        if let a, let w = a.week {
+            parts.append("Week \(percent(shown(w.left))) \(modeWord())")
+            if let o = a.runOut {
+                parts.append("runs out \(whenText(o, now: now))" + (w.resetsAt.map { ", " + earlyText(o, reset: $0) } ?? ""))
+            } else if let p = a.projected, a.status != .out {
+                parts.append("about \(Int(p.rounded()))% by the reset at this pace")
+            }
+            if let reset = w.resetsAt { parts.append("resets \(whenText(reset, now: now, approx: false))") }
+            if let f = a.five {
+                parts.append("5-hour \(percent(shown(f.left))) \(modeWord())" + (f.resetsAt.map { ", refills \(shortWhen($0, now: now, approx: false))" } ?? ""))
+            }
+        } else {
+            parts.append("No weekly figure in this reading")
+        }
+        let source = r.source == .check ? "by its own check" : "from its usage file"
+        parts.append("read \(ageText(r.ageMinutes)) \(source)")
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// One account as one table row: icon, week bar, percent, status slot; under the bar, only when
+/// there is something to say, one small line of facts. Clicking selects it.
+struct TableRow: View {
+    let account: Account
+    @ObservedObject var model: Model
+    let selected: Bool
+    let showName: Bool
+    let slotWidth: CGFloat
+    let now: Date
+    let onSelect: () -> Void
+    @AppStorage("panel.fiveHour") private var showFiveHour = true
+    @AppStorage("panel.resets") private var showResets = true
+    @State private var hover = false
+
+    var body: some View {
+        let reading = model.readings[account.id]
+        let problem = model.problems[account.id]
+        let checking = model.checking.contains(account.id)
+        let split = model.breakdown(for: account)
+        let fresh = split.flatMap { $0.stale ? nil : $0.entry }
+        let a = model.assessment(for: account, now: now)
+        let facts = a.map { rowFacts($0, fable: fresh.map(fableInfo), ratePerHour: fresh?.ratePerHour, showFive: showFiveHour,
+                                     showReset: showResets, extra: extraFacts(reading, split: split, problem: problem), now: now) } ?? []
+        HStack(alignment: .center, spacing: 10) {
+            AccountIcon(account: account)
+                .overlay(alignment: .bottomTrailing) {
+                    if checking { ProgressView().controlSize(.mini).scaleEffect(0.6).offset(x: 5, y: 5) }
+                }
+            VStack(alignment: .leading, spacing: 1) {
+                if showName { Text(account.name).font(.system(size: 9.5, weight: .semibold)).lineLimit(1) }
+                HStack(spacing: Metrics.gap) {
+                    if let a, let w = a.week {
+                        WeekBar(limit: w, parts: fresh.map(\.byModel), status: a.status, now: now)
+                        Text(percent(shown(w.left)))
+                            .font(.system(size: 17, weight: .bold)).monospacedDigit()
+                            .foregroundStyle(Ink.status(a.status))
+                            .lineLimit(1)
+                            .frame(width: Metrics.pctWidth, alignment: .trailing)
+                            .help("\(a.status.word): \(percent(shown(w.left))) of the week \(modeWord()).")
+                        let slot = statusSlot(a, now: now)
+                        Text(slot.text)
+                            .font(Font(Metrics.slotFont).weight(Ink.weight(slot.tone)))
+                            .foregroundStyle(Ink.tone(slot.tone))
+                            .lineLimit(1)
+                            .frame(width: slotWidth, alignment: .trailing)
+                            .help(slot.help)
+                    } else {
+                        Text(reading != nil ? "No weekly figure in this reading"
+                             : problem ?? (checking ? "Checking now…" : "No reading yet"))
+                            .font(.system(size: 10.5, weight: .medium)).lineLimit(1)
+                            .frame(maxWidth: .infinity, minHeight: 21, alignment: .leading)
+                    }
+                }
+                if !facts.isEmpty { FactLine(facts: facts) }
+            }
+        }
+        .padding(.leading, 10)
+        .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .leading) {
+            Rectangle().fill(Ink.ink).frame(width: selected ? 3 : hover ? 1 : 0)
+        }
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .onTapGesture(perform: onSelect)
+        .help(helpText(reading))
+    }
+
+    /// Facts only this view knows: an old split, an old reading, a failed check.
+    func extraFacts(_ r: Reading?, split: (entry: Breakdown, stale: Bool)?, problem: String?) -> [Fact] {
+        var out: [Fact] = []
+        if let split, split.stale {
+            out.append(Fact(text: "split \(ageText(model.breakdown?.ageMinutes ?? 0).replacingOccurrences(of: " ago", with: " old"))", tone: .plain,
+                            help: "The breakdown file hasn't been updated in over 45 minutes, so its model split and what's using it aren't shown."))
+        }
+        if let r, r.ageMinutes >= 20 {
+            let old = ageText(r.ageMinutes).replacingOccurrences(of: " ago", with: " old")
+            out.append(Fact(text: "reading \(old)", tone: .strong, help: "This reading is \(old), so it may be out of date. ↻ at the top checks now."))
+        }
+        if let problem, r != nil {
+            out.append(Fact(text: "⚠︎ check failed", tone: .strong, help: problem))
+        }
+        return out
+    }
+
+    func helpText(_ r: Reading?) -> String {
+        var parts = [account.name]
+        let sub = model.subtitle(account)
+        if !sub.isEmpty { parts.append(sub) }
+        parts.append(selected ? "Click to close its details" : "Click for its details")
+        if let r {
+            switch r.source {
+            case .check: parts.append("Read by this app's own Claude Code check, \(ageText(r.ageMinutes))")
+            case .file(let p): parts.append("Read from \(p.replacingOccurrences(of: home, with: "~")), \(ageText(r.ageMinutes))")
+            }
+        }
+        return parts.joined(separator: "\n")
+    }
+}
+
+/// Accounts with no reading, folded into one quiet line that opens to say why each has none.
 struct NoReadingList: View {
     let list: [Account]
     @ObservedObject var model: Model
@@ -1595,11 +1607,11 @@ struct NoReadingList: View {
     @AppStorage("panel.noReading.open") private var open = false
     var body: some View {
         let isOpen = forceOpen ?? open
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             Button { open.toggle() } label: {
                 HStack(spacing: 5) {
                     Text(list.count == 1 ? "1 more account: no reading yet" : "\(list.count) more accounts: no reading yet")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .medium))
                     Image(systemName: isOpen ? "chevron.up" : "chevron.down").font(.system(size: 8, weight: .bold))
                     Spacer()
                 }
@@ -1609,26 +1621,19 @@ struct NoReadingList: View {
             .help(isOpen ? "Hide them" : "Show which, and why")
             if isOpen {
                 ForEach(list) { a in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Group {
-                            if let icon = appIcon(a) { Image(nsImage: icon).resizable().interpolation(.high) }
-                            else { Image(systemName: a.symbol).font(.system(size: 11)).foregroundStyle(a.tint) }
-                        }
-                        .frame(width: 16, height: 16)
-                        .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 3 }
-                        Text(a.name).font(.system(size: 11, weight: .semibold)).fixedSize()
-                        Text(reason(a)).font(.system(size: 10.5))
-                            .foregroundStyle(model.problems[a.id] != nil ? Ink.warn : .primary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    HStack(alignment: .center, spacing: 8) {
+                        AccountIcon(account: a, size: 14)
+                        Text(a.name).font(.system(size: 10.5, weight: .semibold)).fixedSize()
+                        Text(reason(a)).font(.system(size: 10.5)).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.leading, 10)
     }
 
     func reason(_ a: Account) -> String {
-        if let p = model.problems[a.id] { return p }
+        if let p = model.problems[a.id] { return "⚠︎ " + p }
         if model.checking.contains(a.id) { return "Checking now…" }
         return "Not checked yet. ↻ checks it now."
     }
@@ -1640,9 +1645,9 @@ struct OnOffStyle: ToggleStyle {
         let on = configuration.isOn
         Button { configuration.isOn.toggle() } label: {
             ZStack(alignment: on ? .trailing : .leading) {
-                Capsule().fill(on ? Color.primary : Color.clear)
-                Capsule().strokeBorder(Color.primary, lineWidth: 1.25)
-                Circle().fill(on ? Color(nsColor: .textBackgroundColor) : Color.primary).frame(width: 12, height: 12).padding(3)
+                Capsule().fill(on ? Ink.ink : Color.clear)
+                Capsule().strokeBorder(Ink.ink, lineWidth: 1.25)
+                Circle().fill(on ? Color(nsColor: .textBackgroundColor) : Ink.ink).frame(width: 12, height: 12).padding(3)
             }
             .frame(width: 34, height: 18)
             .contentShape(Capsule())
@@ -1659,17 +1664,19 @@ struct StoredToggle: View {
 }
 
 struct SettingsPanel: View {
+    let list: [Account]
     @AppStorage("title.metric") private var metric = "now"
     @AppStorage("title.style") private var style = "icons"
     @AppStorage("title.warn") private var warnMark = true
     @AppStorage("display.mode") private var displayMode = "used"
     @AppStorage("panel.fiveHour") private var showFiveHour = true
     @AppStorage("panel.resets") private var showResets = true
+    @AppStorage("panel.names") private var showNames = false
     @AppStorage("notify.resets") private var notifyResets = true
     @State private var openAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 16) {
             section("Numbers") {
                 row("Show as") {
                     Picker("", selection: $displayMode) {
@@ -1682,7 +1689,7 @@ struct SettingsPanel: View {
                 note("“Used” matches Claude's own usage screen. The bars always show what's used.")
             }
             section("Menu bar") {
-                ForEach(accounts) { a in row(a.name) { StoredToggle(a) } }
+                ForEach(list) { a in row(a.name) { StoredToggle(a) } }
                 row("Number") {
                     Picker("", selection: $metric) {
                         Text("Tightest limit").tag("now")
@@ -1693,8 +1700,8 @@ struct SettingsPanel: View {
                 }
                 row("Mark") {
                     Picker("", selection: $style) {
-                        Text(accounts.map(\.glyph).joined(separator: " ")).tag("icons")
-                        Text(accounts.map(\.letter).joined(separator: " ")).tag("letters")
+                        Text(list.map(\.glyph).joined(separator: " ")).tag("icons")
+                        Text(list.map(\.letter).joined(separator: " ")).tag("letters")
                         Text("None").tag("none")
                     }
                     .fixedSize()   // a pop-up, not segments: six accounts' marks don't fit as segments
@@ -1703,8 +1710,10 @@ struct SettingsPanel: View {
                 note("“Tightest limit” is whichever of the weekly and 5-hour limits is closer to running out. The warning mark (⚠︎) shows when an account will run out before it resets, or a Fable allowance stops within 6 hours.")
             }
             section("Panel") {
+                row("Show account names") { Toggle("", isOn: $showNames) }
                 row("5-hour limit") { Toggle("", isOn: $showFiveHour) }
                 row("Reset times") { Toggle("", isOn: $showResets) }
+                note("Names show as small text over each bar; hover an icon for its name either way.")
             }
             section("App") {
                 row("Notify when a limit resets") { Toggle("", isOn: $notifyResets) }
@@ -1719,7 +1728,7 @@ struct SettingsPanel: View {
                 if argValue("--config") == nil, FileManager.default.fileExists(atPath: configPath) {
                     note("Accounts: \(configPath.replacingOccurrences(of: home, with: "~"))").textSelection(.enabled)
                 }
-                Button("Quit Claude Usage Bar") { NSApp.terminate(nil) }
+                Button("Quit Claude Usage Bar") { NSApp.terminate(nil) }.buttonStyle(OutlineButton())
             }
         }
         .toggleStyle(OnOffStyle())
@@ -1732,11 +1741,9 @@ struct SettingsPanel: View {
     }
 
     private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             Text(title.uppercased()).font(.system(size: 10, weight: .bold))
-            VStack(alignment: .leading, spacing: 8) { content() }
-                .padding(10)
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.2), lineWidth: 1))
+            content()
         }
     }
 
@@ -1751,36 +1758,61 @@ struct SettingsPanel: View {
 
 let panelHelp = """
 Each account has a weekly limit that refills all at once at its reset, and a 5-hour limit inside it; the big number is the week.
-On each bar, solid is used so far, the outline is where the week ends at this pace, the upright mark is today and the right-hand end is the reset.
-Fable has its own smaller allowance inside the week, and everything under "What's using it" is an estimate from Claude Code's logs; the bar is Claude's own meter.
+On each bar, solid is used so far, the outline is where the week ends at this pace, the upright tick is today and the right-hand end is the reset.
+Click a row for its details. Fable has its own smaller allowance inside the week, and the model colours and everything about sessions are estimates from Claude Code's logs; the bar's length is Claude's own meter.
 """
+
+/// Heights the panel measures of itself, so the detail can be capped to what the screen has room for.
+struct HeightKey: PreferenceKey {
+    static let defaultValue: [String: CGFloat] = [:]
+    static func reduce(value: inout [String: CGFloat], nextValue: () -> [String: CGFloat]) { value.merge(nextValue()) { $1 } }
+}
+extension View {
+    func reportHeight(_ key: String) -> some View {
+        background(GeometryReader { g in Color.clear.preference(key: HeightKey.self, value: [key: g.size.height]) })
+    }
+}
+
+/// The widest status-slot text among these accounts, so the column fits all of them and no more.
+func slotColumnWidth(_ texts: [String]) -> CGFloat { max(24, texts.map { textWidth($0, Metrics.slotFont) }.max() ?? 0) }
+
+/// The most the detail region may take: the panel stays within `Metrics.maxShare` of the screen.
+func detailCap(screen: CGFloat, top: CGFloat, foot: CGFloat) -> CGFloat {
+    max(140, screen * Metrics.maxShare - 2 * Metrics.pad - top - foot - 3 * Metrics.stack - 1)
+}
 
 struct PanelView: View {
     @ObservedObject var model: Model
-    @AppStorage("panel.fiveHour") private var showFiveHour = true
+    let list: [Account]
+    @AppStorage("panel.names") private var showNames = false
     @AppStorage("display.mode") private var displayMode = "used"
     @Environment(\.colorScheme) private var scheme
     @State private var showSettings: Bool
-    let forceOpen: Bool?
+    @State private var selected: String?
+    @State private var heights: [String: CGFloat] = [:]
+    let forceNames: Bool?
+    let forceNoReadingOpen: Bool?
+    let screenHeight: CGFloat?
     let now: Date?
     let onOpen: (Account) -> Void
 
-    let forceRuns: Bool?
-
-    init(model: Model, showSettings: Bool = false, forceOpen: Bool? = nil, forceRuns: Bool? = nil, now: Date? = nil,
-         onOpen: @escaping (Account) -> Void) {
+    init(model: Model, list: [Account] = accounts, showSettings: Bool = false, select: String? = nil, forceNames: Bool? = nil,
+         forceNoReadingOpen: Bool? = nil, screenHeight: CGFloat? = nil, now: Date? = nil, onOpen: @escaping (Account) -> Void) {
         self.model = model
-        self.onOpen = onOpen
-        self.forceOpen = forceOpen
-        self.forceRuns = forceRuns
+        self.list = list
+        self.forceNames = forceNames
+        self.forceNoReadingOpen = forceNoReadingOpen
+        self.screenHeight = screenHeight
         self.now = now
+        self.onOpen = onOpen
         _showSettings = State(initialValue: showSettings)
+        _selected = State(initialValue: select)
     }
 
-    /// Model families drawn in any account's bar, for the one legend under the accounts.
+    /// Model families drawn in any account's bar, for the foot line.
     var legendFamilies: [String] {
         var found: [String] = []
-        for a in accounts {
+        for a in list {
             guard let s = model.breakdown(for: a), !s.stale, model.readings[a.id]?.week != nil else { continue }
             for p in s.entry.byModel where p.points > 0 && !found.contains(p.family) { found.append(p.family) }
         }
@@ -1791,95 +1823,96 @@ struct PanelView: View {
         let now = self.now ?? Date()
         let anyReading = !model.readings.isEmpty
         // Accounts with no reading fold into one line, once at least one account has a reading.
-        let quiet = anyReading ? accounts.filter { model.readings[$0.id] == nil } : []
-        let shownAccounts = accounts.filter { a in !quiet.contains { $0.id == a.id } }
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(showSettings ? "Settings" : "Claude usage").font(.system(size: 14, weight: .bold))
-                    .help(showSettings ? "" : panelHelp)
-                if !showSettings {
-                    Text("% of week \(modeWord())" + (oldest.map { " · \(ageText($0))" } ?? ""))
-                        .font(.system(size: 10, weight: .medium))
-                        .help(panelHelp)
-                }
-                Spacer()
-                if !showSettings {
-                    if model.refreshing {
-                        ProgressView().controlSize(.small).frame(width: 16, height: 16)
-                    } else {
-                        Button { model.loadFiles(); model.check(accounts) } label: { Image(systemName: "arrow.clockwise") }
-                            .buttonStyle(.borderless)
-                            .help("Check every account now")
+        let quiet = anyReading ? list.filter { model.readings[$0.id] == nil } : []
+        let rows = list.filter { a in !quiet.contains { $0.id == a.id } }
+        let slotW = slotColumnWidth(rows.compactMap { a in model.assessment(for: a, now: now).flatMap { $0.week != nil ? statusSlot($0, now: now).text : nil } })
+        let chosen = showSettings ? nil : rows.first { $0.id == selected }
+        let cap = detailCap(screen: screenHeight ?? NSScreen.main?.visibleFrame.height ?? 900,
+                            top: heights["top"] ?? 0, foot: heights["foot"] ?? 0)
+        VStack(alignment: .leading, spacing: Metrics.stack) {
+            VStack(alignment: .leading, spacing: 8) {
+                header
+                if showSettings {
+                    SettingsPanel(list: list)
+                } else {
+                    if let problem = configProblem {
+                        Text("⚠︎ " + problem).font(.system(size: 11, weight: .semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { i, a in
+                            if i > 0, rows[i - 1].panelSection != a.panelSection { Spacer().frame(height: 7) }
+                            TableRow(account: a, model: model, selected: chosen?.id == a.id, showName: forceNames ?? showNames,
+                                     slotWidth: slotW, now: now) {
+                                selected = selected == a.id ? nil : a.id
+                            }
+                        }
+                    }
+                    if !quiet.isEmpty {
+                        NoReadingList(list: quiet, model: model, forceOpen: forceNoReadingOpen).padding(.top, 2)
                     }
                 }
-                Button { showSettings.toggle() } label: {
-                    Image(systemName: showSettings ? "chevron.backward" : "gearshape")
-                }
-                .buttonStyle(.borderless)
-                .help(showSettings ? "Back" : "Settings")
             }
-            .foregroundStyle(.primary)
-            if showSettings {
-                SettingsPanel()
-            } else {
-                if let problem = configProblem {
-                    Label(problem, systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Ink.warn)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            .reportHeight("top")
+            if let chosen {
+                Rectangle().fill(Ink.ink).frame(height: 1)
+                let detail = AccountDetail(account: chosen, model: model, now: now) { onOpen(chosen) }.reportHeight("detail")
+                if (heights["detail"] ?? 0) > cap {
+                    ScrollView(.vertical) { detail }.frame(height: cap)
+                } else {
+                    detail
                 }
-                VStack(spacing: 0) {
-                    ForEach(Array(shownAccounts.enumerated()), id: \.element.id) { i, a in
-                        if i > 0, shownAccounts[i - 1].panelSection != a.panelSection {
-                            Rectangle().fill(Color.primary.opacity(0.2)).frame(height: 1)
-                                .padding(.vertical, 4).padding(.horizontal, 8)
-                        }
-                        AccountRow(account: a, model: model, showFiveHour: showFiveHour, forceOpen: forceOpen, forceRuns: forceRuns,
-                                   now: now) { onOpen(a) }
-                    }
-                }
-                if !quiet.isEmpty {
-                    Rectangle().fill(Color.primary.opacity(0.2)).frame(height: 1).padding(.horizontal, 8)
-                    NoReadingList(list: quiet, model: model, forceOpen: forceOpen)
-                }
-                if anyReading {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 10) {
-                            HStack(spacing: 3) { Rectangle().fill(Color.primary).frame(width: 12, height: 6); Text("used") }
-                            HStack(spacing: 3) {
-                                Rectangle().strokeBorder(Color.primary, lineWidth: 1).frame(width: 12, height: 6)
-                                Text("at this pace")
-                            }
-                            HStack(spacing: 3) { Rectangle().fill(Color.primary).frame(width: 2, height: 10); Text("today") }
-                            HStack(spacing: 3) { Rectangle().fill(Color.primary).frame(width: 1.5, height: 10); Text("reset") }
-                            Spacer(minLength: 0)
-                        }
-                        .help("Each bar is the whole week up to its reset: solid is used so far, the outline is where the week ends at this pace, the upright mark is today.")
-                        let families = legendFamilies
-                        if !families.isEmpty {
-                            HStack(spacing: 8) {
-                                ForEach(families, id: \.self) { f in
-                                    HStack(spacing: 3) {
-                                        Rectangle().fill(modelColor(f)).frame(width: 9, height: 6)
-                                        Text(modelName(f)).fixedSize()
-                                    }
-                                }
-                                Text("· estimated").fixedSize()
-                                Spacer(minLength: 0)
-                            }
-                            .help("The colours split what's used by model, and the shares under \"What's using it\" are estimated from Claude Code's logs; the bar's length is Claude's own meter.")
-                        }
-                    }
-                    .font(.system(size: 9.5, weight: .medium))
-                    .padding(.horizontal, 8)
-                    .padding(.top, 2)
-                }
+            }
+            if anyReading && !showSettings {
+                foot.reportHeight("foot")
             }
         }
         .padding(Metrics.pad)
-        .frame(width: Metrics.panelWidth)
+        .frame(width: Metrics.panelWidth, alignment: .leading)
+        .foregroundStyle(Ink.ink)
         .background(scheme == .dark ? Color.black : Color.white)
+        .onPreferenceChange(HeightKey.self) { heights.merge($0) { $1 } }
+    }
+
+    var header: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(showSettings ? "Settings" : "Claude usage").font(.system(size: 13, weight: .bold))
+                .help(showSettings ? "" : panelHelp)
+            if !showSettings {
+                Text("% of week \(modeWord())" + (oldest.map { " · \(ageText($0))" } ?? ""))
+                    .font(.system(size: 10, weight: .medium))
+                    .help(panelHelp)
+            }
+            Spacer()
+            if !showSettings {
+                if model.refreshing {
+                    ProgressView().controlSize(.small).frame(width: 16, height: 16)
+                } else {
+                    Button { model.loadFiles(); model.check(list) } label: { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(.borderless)
+                        .help("Check every account now")
+                }
+            }
+            Button { showSettings.toggle() } label: {
+                Image(systemName: showSettings ? "chevron.backward" : "gearshape")
+            }
+            .buttonStyle(.borderless)
+            .help(showSettings ? "Back" : "Settings")
+        }
+        .foregroundStyle(Ink.ink)
+    }
+
+    /// One line of small print in place of a legend.
+    var foot: some View {
+        let families = legendFamilies
+        var t = Text("solid used · outline at this pace · tick today")
+        if !families.isEmpty {
+            for f in families { t = t + Text("  ●").foregroundStyle(modelColor(f)) + Text(" " + modelName(f)) }
+            t = t + Text(" · estimated from logs")
+        }
+        return t.font(.system(size: 9, weight: .medium)).lineLimit(1).padding(.leading, 10)
+            .help("Each bar is the whole week up to its reset: solid is used so far, the outline is where the week ends at this pace, the upright tick is today."
+                  + (families.isEmpty ? "" : " The colours split what's used by model, estimated from Claude Code's logs; the bar's length is Claude's own meter."))
     }
 
     /// Age of the oldest reading on screen, for the header.
@@ -1958,10 +1991,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 }
 
+/// Renders a panel view offscreen and returns it with its height. The panel measures itself to cap
+/// its detail, which takes a few layout passes to settle.
+func renderPanel(_ root: some View, scheme: ColorScheme) -> (rep: NSBitmapImageRep?, height: CGFloat) {
+    let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+    let view = NSHostingView(rootView: root.background(scheme == .dark ? Color.black : Color.white).environment(\.colorScheme, scheme))
+    view.appearance = appearance
+    view.frame = NSRect(origin: .zero, size: view.fittingSize)
+    let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    window.appearance = appearance
+    window.contentView = view
+    for _ in 0..<6 {
+        view.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        let size = view.fittingSize
+        if size != view.frame.size { window.setContentSize(size); view.frame = NSRect(origin: .zero, size: size) }
+    }
+    view.layoutSubtreeIfNeeded()
+    guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return (nil, view.bounds.height) }
+    view.cacheDisplay(in: view.bounds, to: rep)
+    return (rep, view.bounds.height)
+}
+
 /// Fetches live numbers, then renders the panel and settings, dark and light, to PNGs. With
 /// `--config <file>` it renders that file's accounts from their usage_file readings only: no Claude
-/// Code check and no network, so fixture files can be rendered safely. With a breakdown file it also
-/// renders the panel with every "What's using it" section open (panel-expanded-*.png).
+/// Code check and no network, so fixture files can be rendered safely. Besides the closed table it
+/// renders the table with each account's details open (open-N-*.png), the names shown, and the
+/// no-reading line open, and prints each shot's height against the cap for a `--screen-height`
+/// tall screen (900 if not given).
 func snapshot(to dir: String) {
     let model = Model()
     // A history file is only read, and only when named: a snapshot never writes the app's own one.
@@ -1973,30 +2030,23 @@ func snapshot(to dir: String) {
         DispatchQueue.main.async { model.check(accounts) { done.signal() } }
         while done.wait(timeout: .now()) == .timedOut { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
     }
-    var views: [(String, Bool, Bool?, Bool?)] = [("panel", false, false, false), ("settings", true, nil, nil)]
-    if model.breakdown != nil {
-        views.append(("panel-expanded", false, true, false))
-        if model.breakdown?.accounts.contains(where: { $0.topSessions.contains(where: isBackground) }) == true {
-            views.append(("panel-runs-open", false, true, true))
-        }
-    }
+    let screen = argValue("--screen-height").flatMap { Double($0) }.map { CGFloat($0) } ?? 900
     let shotNow = Date()   // one clock for every shot, so light and dark say the same times
-    for (look, scheme, appearance, bg) in [("dark", ColorScheme.dark, NSAppearance.Name.darkAqua, Color.black),
-                                           ("light", ColorScheme.light, NSAppearance.Name.aqua, Color.white)] {
-        for (name, settings, open, runs) in views {
-            let view = NSHostingView(rootView: PanelView(model: model, showSettings: settings, forceOpen: open, forceRuns: runs,
-                                                         now: shotNow) { _ in }
-                .background(bg)
-                .environment(\.colorScheme, scheme))
-            view.appearance = NSAppearance(named: appearance)
-            view.frame = NSRect(origin: .zero, size: view.fittingSize)
-            let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
-            window.appearance = NSAppearance(named: appearance)
-            window.contentView = view
-            view.layoutSubtreeIfNeeded()
-            guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
-            view.cacheDisplay(in: view.bounds, to: rep)
-            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(dir)/\(name)-\(look).png"))
+    var views: [(name: String, settings: Bool, select: String?, names: Bool?, noReading: Bool?)] =
+        [("panel", false, nil, false, false), ("settings", true, nil, nil, nil), ("panel-names", false, nil, true, false)]
+    if accounts.contains(where: { model.readings[$0.id] == nil }) { views.append(("panel-noreading-open", false, nil, false, true)) }
+    for (i, a) in accounts.enumerated() where model.readings[a.id] != nil {
+        views.append(("open-\(i + 1)", false, a.id, false, false))
+    }
+    print("cap: the panel stays under \(Int(screen * Metrics.maxShare))pt (\(Int(Metrics.maxShare * 100))% of a \(Int(screen))pt screen)")
+    for scheme in [ColorScheme.dark, .light] {
+        let look = scheme == .dark ? "dark" : "light"
+        for v in views {
+            let (rep, height) = renderPanel(PanelView(model: model, showSettings: v.settings, select: v.select, forceNames: v.names,
+                                                      forceNoReadingOpen: v.noReading, screenHeight: screen, now: shotNow) { _ in },
+                                            scheme: scheme)
+            try? rep?.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(dir)/\(v.name)-\(look).png"))
+            if scheme == .light { print("height \(v.name): \(Int(height.rounded()))pt\(height > screen * Metrics.maxShare && !v.settings ? "  OVER THE CAP" : "")") }
         }
     }
     print(menuBarTitle(model).string)
@@ -2105,8 +2155,11 @@ func selftest() -> Int32 {
         let m = Model()
         m.breakdown = readBreakdownFile(file(name, json))
         m.readings[acct.id] = Reading(weekUsed: 40, weekResets: drawNow.addingTimeInterval(3 * 86400), fiveUsed: nil, fiveResets: nil, takenAt: drawNow)
-        let v = NSHostingView(rootView: AccountRow(account: acct, model: m, showFiveHour: true, forceOpen: true, now: drawNow) {}
-            .frame(width: 320).background(Color.white).environment(\.colorScheme, .light))
+        let v = NSHostingView(rootView: VStack(spacing: 10) {
+                TableRow(account: acct, model: m, selected: true, showName: false, slotWidth: 80, now: drawNow) {}
+                AccountDetail(account: acct, model: m, now: drawNow) {}
+            }
+            .frame(width: Metrics.inner).background(Color.white).environment(\.colorScheme, .light))
         v.frame = NSRect(origin: .zero, size: v.fittingSize)
         v.layoutSubtreeIfNeeded()
         guard v.bounds.height > 40, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return nil }
@@ -2163,16 +2216,25 @@ func selftest() -> Int32 {
     expect("status: an empty 5-hour window is out until it refills", fiveOut.status == .out && fiveOut.fiveOut
            && fiveOut.backAt == now.addingTimeInterval(2 * 3600))
     expect("status: the 5-hour limit is ignored when hidden", status(read(30, five: 100), five: false) == .onTrack)
-    expect("status: a busy 5-hour window leaves the week on track (only its tag warns)", status(read(20, five: 85)) == .onTrack)
+    expect("status: a busy 5-hour window leaves the week on track (only its fact is bold)", status(read(20, five: 85)) == .onTrack)
     // The big percent: black unless the week itself runs out early or is tight, red when out.
     let lowWeek = Reading(weekUsed: 3, weekResets: now.addingTimeInterval(6.5 * 86400), fiveUsed: nil, fiveResets: nil,
                           takenAt: now.addingTimeInterval(-36 * 60))
     let fableTue = FableInfo(usedPct: 60, stopsAt: now.addingTimeInterval(2 * 86400))
-    expect("percent colour: an old reading whose week lasts is black", Ink.status(assess(lowWeek, fable: nil, fiveHour: true, now: now).status) == .primary)
+    expect("percent colour: an old reading whose week lasts is black", Ink.status(assess(lowWeek, fable: nil, fiveHour: true, now: now).status) == Ink.ink)
     expect("percent colour: Fable running out early while the week lasts is black",
-           Ink.status(assess(read(20), fable: fableTue, fiveHour: true, now: now).status) == .primary)
+           Ink.status(assess(read(20), fable: fableTue, fiveHour: true, now: now).status) == Ink.ink)
     expect("percent colour: old reading and Fable running out, week lasts, is black",
-           Ink.status(assess(lowWeek, fable: fableTue, fiveHour: true, now: now).status) == .primary)
+           Ink.status(assess(lowWeek, fable: fableTue, fiveHour: true, now: now).status) == Ink.ink)
+    expect("percent colour: a tight week is black (the warning colour is only for running out early)",
+           Ink.status(assess(read(46), fable: nil, fiveHour: true, now: now).status) == Ink.ink
+           && Ink.status(assess(read(51), fable: nil, fiveHour: true, now: now).status) == Ink.ink)
+    expect("colour: the warning colour marks exactly the weeks that run out early, from 0 to 100% used",
+           stride(from: 0.0, through: 100, by: 0.5).allSatisfy { u in
+               let a = assess(read(u), fable: nil, fiveHour: true, now: now)
+               return (Ink.status(a.status) == Ink.warn) == (a.status == .runsOutEarly)
+                   && (statusSlot(a, now: now, cal: cal).tone == .warn) == (a.status == .runsOutEarly)
+           })
     expect("percent colour: the week running out early is orange, used up is red",
            Ink.status(assess(read(60), fable: nil, fiveHour: true, now: now).status) == Ink.warn
            && Ink.status(assess(read(100), fable: nil, fiveHour: true, now: now).status) == Ink.out)
@@ -2183,27 +2245,39 @@ func selftest() -> Int32 {
            && !needsWarning(assess(read(20), fable: FableInfo(usedPct: 80, stopsAt: now.addingTimeInterval(8 * 3600)), fiveHour: true, now: now), now: now)
            && !needsWarning(assess(read(46), fable: nil, fiveHour: true, now: now), now: now))
 
-    func chipList(_ r: Reading, fable: FableInfo? = nil, rate: Double? = nil) -> [Chip] {
-        chips(assess(r, fable: fable, fiveHour: true, now: now), fable: fable, ratePerHour: rate, now: now, cal: cal)
+    func slot(_ r: Reading) -> Fact { statusSlot(assess(r, fable: nil, fiveHour: true, now: now), now: now, cal: cal) }
+    func facts(_ r: Reading, fable: FableInfo? = nil, rate: Double? = nil, five: Bool = true, reset: Bool = true) -> [Fact] {
+        rowFacts(assess(r, fable: fable, fiveHour: true, now: now), fable: fable, ratePerHour: rate, showFive: five, showReset: reset,
+                 now: now, cal: cal)
     }
-    let early = chipList(read(60))   // runs out 56 hours from now: Tuesday 10pm
-    expect("chips: running out early says what, when and how early", early.first?.text == "runs out Tue 10pm · 28 hours early" && early.first?.tone == .warn)
-    expect("chips: a week that lasts gets no tag", chipList(read(20)).isEmpty && chipList(read(46)).isEmpty)
-    expect("chips: its hover says how early and when it resets", early.first?.help.contains("1 day early") == false
-           && early.first?.help.contains("28 hours early") == true && early.first?.help.contains("Thursday at 2am") == true)
-    expect("chips: a used-up week says so", chipList(read(100)).first?.text == "week used up" && chipList(read(100)).first?.tone == .out)
-    expect("chips: a used-up 5-hour limit says when it's back", chipList(read(30, five: 100)).first?.text == "5-hour used up · back today 4pm")
-    expect("chips: Fable allowance as a percent", chipList(read(20), fable: FableInfo(usedPct: 70, stopsAt: nil)).map(\.text) == ["Fable 70%"])
-    let fableOut = chipList(read(60), fable: FableInfo(usedPct: 95, stopsAt: at(6, 21, 5)))
-    expect("chips: Fable running out names Fable, in Fable's colour, after the week",
-           fableOut.map(\.text) == ["runs out Tue 10pm · 28 hours early", "Fable runs out tonight 9pm"] && fableOut[1].tone == .fable)
-    expect("chips: Fable within 6 hours gets the warning outline",
-           chipList(read(20), fable: FableInfo(usedPct: 95, stopsAt: now.addingTimeInterval(5 * 3600))).first?.tone == .fableSoon)
-    expect("chips: 5-hour shows once half used, warns at 80",
-           chipList(read(20, five: 30)).isEmpty && chipList(read(20, five: 55)).first?.text == "5-hour 55%"
-           && chipList(read(20, five: 55)).first?.tone == .plain && chipList(read(20, five: 85)).first?.tone == .warn)
-    expect("chips: rate now, when the file has it", chipList(read(20), rate: 3.14).map(\.text) == ["now 3.1%/h"] && chipList(read(20)).isEmpty)
-    expect("chips: fable info from the breakdown", fableInfo(Breakdown(name: "x", weekPct: nil, byModel: [], bySource: [:], fablePoints: 35,
+    let early = slot(read(60))   // runs out 56 hours from now: Tuesday 10pm; resets Thursday 2am
+    expect("slot: running out early says when, in the warning colour", early.text == "out Tue 10pm" && early.tone == .warn)
+    expect("slot: its hover says how early and when it resets", !early.help.contains("1 day early")
+           && early.help.contains("28 hours early") && early.help.contains("Thursday at 2am"))
+    expect("slot: a week that lasts is a quiet ok", slot(read(20)).text == "ok" && slot(read(20)).tone == .quiet)
+    expect("slot: tight, running out within 6 hours of the reset, says when in black",
+           slot(read(51)).text.hasPrefix("out ") && slot(read(51)).tone == .strong)
+    expect("slot: heading for 92% says tight, in black", slot(read(46)).text == "tight" && slot(read(46)).tone == .strong)
+    expect("slot: a used-up week says when it's back, in red", slot(read(100)).text == "out till Thu 2am" && slot(read(100)).tone == .out)
+    expect("slot: a used-up 5-hour limit says when it's back", slot(read(30, five: 100)).text == "out till today 4pm")
+    expect("second line: a week that lasts, with nothing else to say, has none", facts(read(20)).isEmpty && facts(read(46)).isEmpty)
+    expect("second line: a week that runs out early names the reset", facts(read(60)).map(\.text) == ["resets Thu 2am"])
+    expect("second line: a used-up week names no reset (its slot does)", facts(read(100)).isEmpty)
+    expect("second line: Fable's allowance as a percent, with Fable's dot",
+           facts(read(20), fable: FableInfo(usedPct: 70, stopsAt: nil)).map(\.text) == ["Fable 70%", "resets Thu 2am"]
+           && facts(read(20), fable: FableInfo(usedPct: 70, stopsAt: nil)).first?.dot == "fable")
+    let full = facts(read(60), fable: FableInfo(usedPct: 95, stopsAt: at(6, 19, 10)), rate: 6.7, five: true)
+    expect("second line: Fable out first, then the rate and the reset, one line",
+           full.map(\.text).joined(separator: " · ") == "Fable out tonight 7:15pm · 6.7%/h · resets Thu 2am")
+    expect("second line: the 5-hour limit once half used, bold from 80, gone when hidden",
+           facts(read(20, five: 30)).isEmpty && facts(read(20, five: 55)).first?.text == "5h 55%"
+           && facts(read(20, five: 55)).first?.tone == .plain && facts(read(20, five: 85)).first?.tone == .strong
+           && facts(read(20, five: 85), five: false).isEmpty)
+    expect("second line: Fable within 6 hours is bold, not a new colour",
+           facts(read(20), fable: FableInfo(usedPct: 95, stopsAt: now.addingTimeInterval(5 * 3600))).first?.tone == .strong)
+    expect("second line: the rate now, when the file has it", facts(read(20), rate: 3.14).first?.text == "3.1%/h")
+    expect("second line: reset times off leaves the reset out", facts(read(60), reset: false).isEmpty)
+    expect("fable: allowance used, from the breakdown", fableInfo(Breakdown(name: "x", weekPct: nil, byModel: [], bySource: [:], fablePoints: 35,
            fableCap: 50, fableCapEta: nil, fullEta: nil, topSessions: [])).usedPct == 70)
 
     func s(_ t: String, _ p: Double, _ m: String = "fable", last: Double? = nil) -> SessionUse { SessionUse(title: t, points: p, model: m, lastHour: last) }
@@ -2219,10 +2293,15 @@ func selftest() -> Int32 {
     expect("rows: with last-hour figures, what's active now comes first", byLast.map(\.title) == ["Active", "Background work", "Big"])
     expect("rows: without them, the week so far decides", useRows([s("Small", 1), s("Big", 9)]).map(\.title) == ["Big", "Small"])
     expect("rows: at most five", useRows((1...9).map { s("r\($0)", Double($0)) }).count == 5)
-    let longTitle = "Quarterly planning and budget review for the team"
-    let w24 = (String(longTitle.prefix(24)) as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .medium)]).width
-    expect("rows: a title gets room for at least 24 characters on its own line",
-           w24 <= titleRoom(valueWidth: 48, lastColumn: false) && w24 <= titleRoom(valueWidth: 36, lastColumn: true))
+    // The widest figures a row can carry (a big conversation, a cold cache, a rate), as the list itself formats them.
+    let busy = UseRow(title: "x", points: 8.8, model: "fable", lastHour: 8.8, contextTokens: 824_000, cacheExpiresAt: now.addingTimeInterval(-60))
+    let busyCells = UseList(lastHour: true, rows: [busy], width: Metrics.column, now: now).cells(busy)
+    let figureWidths = [busyCells.size ?? "", busyCells.cache?.text ?? "", busyCells.pct].map { textWidth($0, useFigureFont) }
+    let room = useTitleRoom(width: Metrics.column, figureWidths: figureWidths)
+    let titles = ["Quarterly planning and budget review", "Refactor the onboarding flow", "Research vector databases for search",
+                  "Weekly Ops Review Meeting Notes", "Draft the investor update"]
+    expect("rows: beside the widest figures, a title shows at least 24 characters before it is cut (room \(Int(room))pt)",
+           figureWidths.allSatisfy { $0 > 0 } && titles.allSatisfy { textWidth(String($0.prefix(24)) + "…", useTitleFont) <= room })
     let dupRows = useRows([s("Docs review", 7, "sonnet"), s("Docs review", 5), s("Draft report", 4), s("fleet: a", 1), s("fleet: b", 1)])
     expect("rows: colliding titles are found, groups aside", collidingTitles(dupRows) == ["Docs review"]
            && collidingTitles(useRows([s("A", 1), s("B", 2)])).isEmpty)
@@ -2234,11 +2313,14 @@ func selftest() -> Int32 {
     let five5 = threadRows([("a", 21), ("b", 12), ("c", 9), ("d", 6), ("e", 4)])
     expect("threads: past four, the top three and other", five5.map(\.name) == ["a", "b", "c", "other"] && five5.last?.points == 10)
     expect("threads: four or fewer, all of them, largest first", threadRows([("x", 1), ("y", 5)]).map(\.name) == ["y", "x"])
-    expect("cache: 23 minutes left is plain", cacheTag(expires: now.addingTimeInterval(23 * 60 + 20), cold: 0.4, now: now) == Chip(text: "cache 23m", tone: .plain, help: cacheTag(expires: now.addingTimeInterval(23 * 60 + 20), cold: 0.4, now: now)?.help ?? ""))
-    expect("cache: 9 minutes left is a warning", cacheTag(expires: now.addingTimeInterval(9 * 60 + 5), cold: 0.4, now: now)?.text == "cache 9m"
-           && cacheTag(expires: now.addingTimeInterval(9 * 60 + 5), cold: 0.4, now: now)?.tone == .warn)
-    expect("cache: expired says cold and the restart cost", cacheTag(expires: now.addingTimeInterval(-60), cold: 0.4, now: now)?.text == "cold · +0.4%")
-    expect("cache: no field, no tag", cacheTag(expires: nil, cold: 0.4, now: now) == nil)
+    expect("cache: 23 minutes left is 23m, in black", cacheTag(expires: now.addingTimeInterval(23 * 60 + 20), cold: 0.4, now: now)?.text == "23m"
+           && cacheTag(expires: now.addingTimeInterval(23 * 60 + 20), cold: 0.4, now: now)?.tone == .plain)
+    expect("cache: under a minute still says 1m", cacheTag(expires: now.addingTimeInterval(20), cold: nil, now: now)?.text == "1m")
+    expect("cache: expired says cold in the warning colour, the restart cost on hover",
+           cacheTag(expires: now.addingTimeInterval(-60), cold: 0.4, now: now)?.text == "cold"
+           && cacheTag(expires: now.addingTimeInterval(-60), cold: 0.4, now: now)?.tone == .warn
+           && cacheTag(expires: now.addingTimeInterval(-60), cold: 0.4, now: now)?.help.contains("0.4%") == true)
+    expect("cache: no field, no mark", cacheTag(expires: nil, cold: 0.4, now: now) == nil)
 
     let wr = now.addingTimeInterval(3 * 86400)
     func hpt(_ hoursAgo: Double, _ u: Double, _ reset: Date = wr) -> HistoryPoint {
@@ -2263,6 +2345,58 @@ func selftest() -> Int32 {
            fastOut.map { abs($0.timeIntervalSince(now) - weekWindow / 3) < 60 } ?? false)
     expect("run-out: 20 used at half way lasts to the reset", runOut(Limit(left: 80, resetsAt: now.addingTimeInterval(half)), at: now) == nil)
     expect("run-out: too early in the window to say", runOut(Limit(left: 90, resetsAt: now.addingTimeInterval(weekWindow * 0.98)), at: now) == nil)
+
+    // The layout itself, drawn: six made-up accounts, one line each (a second only with something to
+    // say), a black bar where there is no model split, and detail that never takes the panel past the cap.
+    let ln = Date()
+    let six = ["Alder", "Birch", "Cedar", "Dogwood", "Elm", "Fir"].enumerated().map { i, n in
+        Account(id: "L\(i)", name: n, subtitle: "", glyph: "", symbol: "circle.fill", tint: .blue, letter: "", configDir: nil,
+                tokenFile: nil, desktopProfile: nil, hasDesktopApp: false)
+    }
+    let lm = Model()
+    for (i, u) in [70.0, 22, 100, 35, 30, 12].enumerated() {
+        lm.readings["L\(i)"] = Reading(weekUsed: u, weekResets: ln.addingTimeInterval(2.5 * 86400), fiveUsed: i == 4 ? 62 : nil,
+                                       fiveResets: ln.addingTimeInterval(2 * 3600), takenAt: ln)
+    }
+    var longSessions: [SessionUse] = []
+    for i in 1...7 {
+        let model = i % 2 == 0 ? "opus" : "fable"
+        longSessions.append(SessionUse(title: "A long session title for the layout check number \(i)", points: Double(10 - i), model: model,
+                                       lastHour: 0.3 * Double(i), contextTokens: 400_000, lastCallAt: ln, cacheExpiresAt: ln.addingTimeInterval(1800)))
+    }
+    for i in 1...8 { longSessions.append(SessionUse(title: "fleet: run \(i)", points: 1, model: "sonnet", lastHour: 0.1)) }
+    lm.breakdown = BreakdownFile(generatedAt: ln, accounts: [
+        Breakdown(name: "Alder", weekPct: 70, byModel: [("fable", 40), ("opus", 20), ("sonnet", 10)], bySource: ["desktop": 50, "subagents": 12, "fleet": 8],
+                  fablePoints: 40, fableCap: 50, fableCapEta: ln.addingTimeInterval(5 * 3600), fullEta: nil, topSessions: longSessions,
+                  ratePerHour: 6.7, byThread: [("Onboarding", 30), ("Data pipeline", 20), ("Reports", 10), ("Misc", 6), ("Other bits", 4)],
+                  activeNow: longSessions)])
+    func panelHeight(select: String?, screen: CGFloat) -> CGFloat {
+        renderPanel(PanelView(model: lm, list: six, select: select, forceNames: false, forceNoReadingOpen: false, screenHeight: screen, now: ln) { _ in },
+                    scheme: .light).height
+    }
+    func rowHeight(_ i: Int) -> CGFloat {
+        renderPanel(TableRow(account: six[i], model: lm, selected: false, showName: false, slotWidth: 90, now: ln) {}.frame(width: Metrics.inner),
+                    scheme: .light).height
+    }
+    let plainRow = rowHeight(1), busyRow = rowHeight(0)
+    expect("layout: an account with nothing more to say is one line (\(Int(plainRow))pt)", plainRow <= 28)
+    expect("layout: an account with facts adds one small line, no more (\(Int(busyRow))pt)", busyRow > plainRow && busyRow <= 44)
+    let closed = panelHeight(select: nil, screen: 900), opened = panelHeight(select: "L0", screen: 900), short = panelHeight(select: "L0", screen: 600)
+    expect("layout: six accounts closed fit in about twelve lines (\(Int(closed))pt)", closed <= 300)
+    expect("layout: one open stays under 80% of a 900pt screen (\(Int(opened))pt)", opened > closed && opened <= 900 * 0.8)
+    expect("layout: on a 600pt screen the detail scrolls, keeping the panel to 80% (\(Int(short))pt)", short <= 600 * 0.8 + 1)
+    func pixel(_ rep: NSBitmapImageRep?, _ x: CGFloat, _ y: CGFloat, width: CGFloat) -> Double? {
+        guard let rep, let c = rep.colorAt(x: Int(x * CGFloat(rep.pixelsWide) / width), y: Int(y * CGFloat(rep.pixelsWide) / width))?
+            .usingColorSpace(.sRGB) else { return nil }
+        return Double(c.redComponent + c.greenComponent + c.blueComponent) / 3
+    }
+    let bar = { (s: ColorScheme) in renderPanel(WeekBar(limit: Limit(left: 50, resetsAt: ln.addingTimeInterval(half)), parts: nil, status: .onTrack, now: ln)
+        .frame(width: 200), scheme: s).rep }
+    // Sampled off the bar's centre line, where the week's hairline runs under the fill.
+    let lightFill = pixel(bar(.light), 40, 4.5, width: 200), darkFill = pixel(bar(.dark), 40, 4.5, width: 200)
+    expect("bar: no model split is solid black in light and white in dark, never grey",
+           (lightFill ?? 1) < 0.08 && (darkFill ?? 0) > 0.92)
+    expect("colour: a model the panel doesn't know is not grey", modelColor("mystery") != .gray && modelColor("mystery") != Ink.warn)
 
     print(failed == 0 ? "selftest: all passed" : "selftest: \(failed) failed")
     return failed == 0 ? 0 : 1
