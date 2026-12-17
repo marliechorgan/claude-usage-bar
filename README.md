@@ -60,6 +60,7 @@ Then create `~/.config/claude-usage-bar/accounts.json` (see `accounts.example.js
 | `desktop_launcher` | Optional. An app that starts this account's desktop app, such as a per-account launcher in `/Applications`. If set, Open its app opens it instead of starting Claude with `desktop_profile`, and the row shows its icon. |
 | `usage_file` | Optional. A file another tool keeps this account's reading in, in Claude Code's statusLine-cache shape: `seven_day_pct`, `seven_day_resets_at`, `five_hour_pct`, `five_hour_resets_at` (ISO time or epoch seconds) and `at_epoch` (when it was read). The app shows whichever is newer, the file or its own check, so a fresh file saves a check. A file without `at_epoch` is ignored. |
 | `role_id` | Optional. This account's id in the roles file (below). |
+| `plan_ends` | Optional. For a cancelled plan, its last day as `YYYY-MM-DD`. Until then the row says it is cancelled and when it ends; from the next day the row is left out. A date the app can't read is reported and the row kept. |
 
 Top-level keys besides `accounts`: `roles` (below) and `breakdown_file` (see [What's using it](#whats-using-it)).
 

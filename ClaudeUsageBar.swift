@@ -148,7 +148,20 @@ func roleLabels(_ source: RoleSource, text: String, for list: [Account] = accoun
     return result
 }
 
-func loadAccounts(_ path: String) -> ([Account], String?) {
+/// `plan_ends` (YYYY-MM-DD, local time): the last day of a cancelled plan. Through that day the row stays and its
+/// subtitle says when it ends; from the day after, the row is left out. nil = keep the row as it is; a bad date is
+/// reported and the row kept, so a typo never hides a live account.
+func planEndState(_ value: String, now: Date = Date()) -> (show: Bool, note: String)? {
+    let f = DateFormatter(); f.locale = Locale(identifier: "en_GB"); f.dateFormat = "yyyy-MM-dd"
+    f.isLenient = false
+    guard value.count == 10, let day = f.date(from: value) else { return nil }
+    let cal = Calendar.current
+    guard let after = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: day)) else { return nil }
+    f.dateFormat = "EEE d MMM"
+    return (now < after, "Cancelled · plan ends \(f.string(from: day))")
+}
+
+func loadAccounts(_ path: String, now: Date = Date()) -> ([Account], String?) {
     let fallback = [Account(id: "default", name: "Claude", subtitle: "claude login", glyph: "✳︎", symbol: "sparkle",
                             tint: Ink.ink, letter: "C", configDir: nil, tokenFile: nil, desktopProfile: nil)]
     guard let data = FileManager.default.contents(atPath: path) else { return (fallback, nil) }
@@ -164,8 +177,17 @@ func loadAccounts(_ path: String) -> ([Account], String?) {
     for (i, row) in rows.enumerated() {
         func text(_ key: String) -> String? { (row[key] as? String).flatMap { $0.isEmpty ? nil : $0 } }
         guard let name = text("name") else { unusable.append("entry \(i + 1) (no name)"); continue }
+        var subtitle = text("subtitle") ?? ""
+        if let ends = text("plan_ends") {
+            if let state = planEndState(ends, now: now) {
+                if !state.show { continue }
+                subtitle = state.note
+            } else {
+                unusable.append("\(name)'s plan_ends, not a YYYY-MM-DD date (row kept)")
+            }
+        }
         let dir = text("config_dir").map { NSString(string: $0).expandingTildeInPath }
-        list.append(Account(id: "\(i)", name: name, subtitle: text("subtitle") ?? "",
+        list.append(Account(id: "\(i)", name: name, subtitle: subtitle,
                             glyph: text("glyph") ?? String(name.prefix(1)), symbol: text("symbol") ?? "circle.fill",
                             tint: tints[text("tint") ?? ""] ?? Ink.ink, letter: String(name.prefix(1)).uppercased(),
                             configDir: dir == defaultDir ? nil : dir,   // naming ~/.claude explicitly would point at a different keychain login
@@ -2063,6 +2085,29 @@ func snapshot(to dir: String) {
 func selftest() -> Int32 {
     var failed = 0
     func expect(_ name: String, _ ok: Bool) { print(ok ? "ok   \(name)" : "FAIL \(name)"); if !ok { failed += 1 } }
+
+    // plan_ends: shown with a note through its last day, left out from the next, a bad date keeps the row.
+    do {
+        let cal = Calendar.current
+        let day = cal.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 12))!
+        expect("plan_ends: shown on its last day", planEndState("2026-12-19", now: day)?.show == true)
+        expect("plan_ends: shown at 23:59 on its last day",
+               planEndState("2026-12-19", now: cal.date(bySettingHour: 23, minute: 59, second: 0, of: day)!)?.show == true)
+        expect("plan_ends: gone the day after", planEndState("2026-12-18", now: day)?.show == false)
+        expect("plan_ends: note names the day", planEndState("2026-12-20", now: day)?.note == "Cancelled · plan ends Sun 20 Dec")
+        expect("plan_ends: bad dates are nil", ["", "2026-13-01", "19 Dec", "2026-12-1", "2026-02-30"].allSatisfy { planEndState($0, now: day) == nil })
+        let tmp = NSTemporaryDirectory() + "cub-plan-\(getpid()).json"
+        try? """
+        {"accounts":[{"name":"Live"},{"name":"Ending","subtitle":"x","plan_ends":"2026-12-20"},
+                     {"name":"Gone","plan_ends":"2026-12-01"},{"name":"Typo","plan_ends":"next week"}]}
+        """.write(toFile: tmp, atomically: true, encoding: .utf8)
+        let (list, note) = loadAccounts(tmp, now: day)
+        try? FileManager.default.removeItem(atPath: tmp)
+        expect("plan_ends: ended row left out, others kept in order", list.map(\.name) == ["Live", "Ending", "Typo"])
+        expect("plan_ends: ids keep file position", list.map(\.id) == ["0", "1", "3"])
+        expect("plan_ends: ending row's subtitle replaced", list[1].subtitle.hasPrefix("Cancelled"))
+        expect("plan_ends: typo reported", note?.contains("Typo") == true)
+    }
 
     let yaml = """
     top: 1
