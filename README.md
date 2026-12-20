@@ -193,3 +193,7 @@ Click the gear in the panel to choose: used or left, which accounts appear in th
 ```
 
 `./build.sh --no-install` builds `dist/Claude Usage Bar.app` without touching the installed copy. If the newest SDK in your Command Line Tools can't compile SwiftUI without Xcode, `build.sh` says so and uses the newest one that can; set `SDKROOT` to choose one yourself.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
